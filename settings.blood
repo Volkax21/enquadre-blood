@@ -1,0 +1,367 @@
+namespace enquadre.settings
+
+@derive(Copy, Eq)
+pub enum QuickMode {
+    Off
+    Main
+    Own
+}
+
+@derive(Copy, Eq)
+pub enum Trigger {
+    Main
+    Copy
+    Save
+}
+
+@derive(Eq)
+pub struct SavedRegion {
+    pub monitor: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub snap: bool = true
+    pub magnifier: bool = true
+    pub cursor: bool = false
+    pub icon_only: bool = false
+    pub sound: bool = false
+    pub notifications: bool = false
+    pub quality: u32 = 92u32
+    pub quick_copy: QuickMode = .Off
+    pub quick_save: QuickMode = .Off
+    pub delay: u32 = 0u32
+    pub ask_save: bool = true
+    pub folder: Option<str> = .None
+    pub after_cmd: Option<str> = .None
+    pub r#region: Option<SavedRegion> = .None
+}
+
+@derive(Eq)
+pub enum CliAction {
+    Capture { trigger: Trigger, delay_override: Option<u32> }
+    OpenFile { path: str }
+    Version
+    Help
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let v = std.num.parse_u32(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let v = std.num.parse_i32(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_on_off(s: str) -> Option<bool> {
+    match s {
+        "on" => .Some(true)
+        "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn fmt_on_off(v: bool) -> str {
+    if v { "on" } else { "off" }
+}
+
+priv fn parse_quick_mode(s: str) -> Option<QuickMode> {
+    match s {
+        "off" => .Some(.Off)
+        "main" => .Some(.Main)
+        "own" => .Some(.Own)
+        _ => .None
+    }
+}
+
+priv fn fmt_quick_mode(m: QuickMode) -> str {
+    match m {
+        .Off => "off"
+        .Main => "main"
+        .Own => "own"
+    }
+}
+
+priv fn split_key_value(line: str) -> (str, str) {
+    let n = line.len()
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            let key: view str = line[0..i]
+            let rest: view str = line[i + 1..]
+            return (key.to_owned(), rest.trim())
+        }
+    }
+    (line.clone(), "")
+}
+
+priv fn parse_region(val: str) -> Option<SavedRegion> {
+    let parts = std.text.split_whitespace(val)
+    let n = parts.len()
+    if n < 5 { return .None }
+    let x = parse_i32_opt(parts[n - 4])?
+    let y = parse_i32_opt(parts[n - 3])?
+    let w = parse_i32_opt(parts[n - 2])?
+    let h = parse_i32_opt(parts[n - 1])?
+    if w <= 0 || h <= 0 { return .None }
+    let monitor: str = if n == 5 {
+        parts[0].clone()
+    } else {
+        let m: str = ""
+        for i in 0u64..(n - 4) {
+            if i > 0 { m.push(" ") }
+            m.push(parts[i])
+        }
+        m
+    }
+    .Some(SavedRegion { monitor, x, y, w, h })
+}
+
+pub fn parse_cli(args: [str]) -> CliAction {
+    let trigger: Trigger = .Main
+    let delay_override: Option<u32> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            if i + 1 < args.len() {
+                return CliAction.OpenFile { path: args[i + 1].clone() }
+            }
+            break
+        } else if arg == "--version" || arg == "-v" {
+            return CliAction.Version
+        } else if arg == "--help" || arg == "-h" {
+            return CliAction.Help
+        } else if arg == "--capture" {
+            i += 1
+        } else if arg == "--copy" {
+            trigger = .Copy
+            i += 1
+        } else if arg == "--save" {
+            trigger = .Save
+            i += 1
+        } else if arg == "--countdown" {
+            if i + 1 < args.len() {
+                if parse_u32_opt(args[i + 1]) is .Some(n) {
+                    delay_override = .Some(n)
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg.starts_with("--countdown=") {
+            let val: view str = arg[12..]
+            if parse_u32_opt(val) is .Some(n) {
+                delay_override = .Some(n)
+            }
+            i += 1
+        } else if arg.starts_with("-") {
+            i += 1
+        } else {
+            return CliAction.OpenFile { path: arg.clone() }
+        }
+    }
+    CliAction.Capture { trigger, delay_override }
+}
+
+pub fn parse_settings(text: str) -> Settings {
+    let s: Settings = Settings {}
+    let lines = std.text.lines_views(text)
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let (key, val) = split_key_value(line)
+        match key {
+            "snap" => {
+                if parse_on_off(val) is .Some(b) { s.snap = b }
+            }
+            "magnifier" => {
+                if parse_on_off(val) is .Some(b) { s.magnifier = b }
+            }
+            "cursor" => {
+                if parse_on_off(val) is .Some(b) { s.cursor = b }
+            }
+            "icon-only" => {
+                if parse_on_off(val) is .Some(b) { s.icon_only = b }
+            }
+            "sound" => {
+                if parse_on_off(val) is .Some(b) { s.sound = b }
+            }
+            "notifications" => {
+                if parse_on_off(val) is .Some(b) { s.notifications = b }
+            }
+            "quality" => {
+                if parse_u32_opt(val) is .Some(q) {
+                    s.quality = std.num.clamp(q, 1u32, 100u32)
+                }
+            }
+            "quick-copy" => {
+                if parse_quick_mode(val) is .Some(m) { s.quick_copy = m }
+            }
+            "quick-save" => {
+                if parse_quick_mode(val) is .Some(m) { s.quick_save = m }
+            }
+            "delay" => {
+                if parse_u32_opt(val) is .Some(d) {
+                    s.delay = std.num.clamp(d, 0u32, 10u32)
+                }
+            }
+            "ask-save" => {
+                if parse_on_off(val) is .Some(b) { s.ask_save = b }
+            }
+            "folder" => {
+                if !val.is_empty() {
+                    s.folder = .Some(val)
+                } else {
+                    s.folder = .None
+                }
+            }
+            "after" => {
+                if !val.is_empty() {
+                    s.after_cmd = .Some(val)
+                } else {
+                    s.after_cmd = .None
+                }
+            }
+            "region" => {
+                if parse_region(val) is .Some(r) {
+                    s.r#region = .Some(r)
+                }
+            }
+            _ => ()
+        }
+    }
+    s
+}
+
+pub fn format_settings(s: Settings) -> str {
+    let out: str = ""
+    out.push("snap ")
+    out.push(fmt_on_off(s.snap))
+    out.push("\nmagnifier ")
+    out.push(fmt_on_off(s.magnifier))
+    out.push("\ncursor ")
+    out.push(fmt_on_off(s.cursor))
+    out.push("\nicon-only ")
+    out.push(fmt_on_off(s.icon_only))
+    out.push("\nsound ")
+    out.push(fmt_on_off(s.sound))
+    out.push("\nnotifications ")
+    out.push(fmt_on_off(s.notifications))
+    out.push("\nquality ")
+    std.text.push_u64(mut out, s.quality.to_u64())
+    out.push("\nquick-copy ")
+    out.push(fmt_quick_mode(s.quick_copy))
+    out.push("\nquick-save ")
+    out.push(fmt_quick_mode(s.quick_save))
+    out.push("\ndelay ")
+    std.text.push_u64(mut out, s.delay.to_u64())
+    out.push("\nask-save ")
+    out.push(fmt_on_off(s.ask_save))
+    out.push("\n")
+    if s.folder is .Some(folder) && !folder.is_empty() {
+        out.push("folder ")
+        out.push(folder)
+        out.push("\n")
+    }
+    if s.after_cmd is .Some(cmd) && !cmd.is_empty() {
+        out.push("after ")
+        out.push(cmd)
+        out.push("\n")
+    }
+    if s.r#region is .Some(r) {
+        out.push("region ")
+        out.push(r.monitor)
+        out.push(" ")
+        std.text.push_i64(mut out, r.x.to_i64())
+        out.push(" ")
+        std.text.push_i64(mut out, r.y.to_i64())
+        out.push(" ")
+        std.text.push_i64(mut out, r.w.to_i64())
+        out.push(" ")
+        std.text.push_i64(mut out, r.h.to_i64())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ENQUADRE_SETTINGS_DIR") is .Some(dir) && !dir.is_empty() {
+        return dir
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(std.path.join(home, ".config"), "Enquadre")
+    }
+    ".config/Enquadre"
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "settings.txt")
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Settings {}
+    }
+    parse_settings(text)
+}
+
+pub fn save_settings(s: Settings) needs { std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    let path = std.path.join(dir, "settings.txt")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    std.sys.write_text(path, format_settings(s)) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+pub fn resolve_save_folder(s: Settings) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if s.folder is .Some(raw) && !raw.is_empty() {
+        if raw == "~" {
+            return if !home.is_empty() { home } else { "~" }
+        }
+        if raw.starts_with("~/") {
+            if !home.is_empty() {
+                let rest: view str = raw[2..]
+                return std.path.join(home, rest.to_owned())
+            }
+            return raw.clone()
+        }
+        return raw.clone()
+    }
+    if !home.is_empty() {
+        std.path.join(std.path.join(home, "Imágenes"), "Capturas")
+    } else {
+        "Imágenes/Capturas"
+    }
+}
+
+pub fn should_quick_copy(s: Settings, trigger: Trigger) -> bool {
+    match s.quick_copy {
+        .Off => false
+        .Main => trigger == .Main
+        .Own => trigger == .Copy
+    }
+}
+
+pub fn should_quick_save(s: Settings, trigger: Trigger) -> bool {
+    match s.quick_save {
+        .Off => false
+        .Main => trigger == .Main
+        .Own => trigger == .Save
+    }
+}

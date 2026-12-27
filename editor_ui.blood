@@ -1,0 +1,2134 @@
+namespace enquadre.editor_ui
+
+/// Action emitted by the editor UI for host integration (clipboard, save, color hex copy).
+pub enum EditorAction {
+    Copy { img: image.Image }
+    Save { img: image.Image }
+    PickHex { color: enquadre.raster.Rgba }
+}
+
+/// Interactive drag state in base-image pixel coordinates.
+pub struct DragState {
+    pub tool: enquadre.raster.Tool
+    pub start: enquadre.raster.PtI
+    pub current: enquadre.raster.PtI
+    pub points: Vec<enquadre.raster.PtI>
+}
+
+/// Undo/redo history entry supporting both annotation additions and destructive crops.
+pub enum HistoryOp {
+    AnnotationAdded {
+        prev_next_step: u32
+    }
+    AnnotationRemoved {
+        item: enquadre.raster.Annotation
+        next_step_after: u32
+    }
+    CropSnapshot {
+        base: image.Image
+        annotations: Vec<enquadre.raster.Annotation>
+        next_step: u32
+    }
+}
+
+/// Hovered UI chrome control.
+@derive(Copy, Eq)
+pub enum HoverTarget {
+    None
+    Tool { idx: u64 }
+    Action { idx: u64 }
+    Swatch { idx: u64 }
+    Width { idx: u64 }
+}
+
+/// Cached text pixel widths for toolbar labels.
+@derive(Copy, Eq)
+pub struct LabelMetrics {
+    pub font_px: u32
+    pub tool_w: [i32; 12]
+    pub action_w: [i32; 5]
+    pub width_w: [i32; 3]
+}
+
+/// Deterministic pixel layout shared by rendering and pointer hit-testing.
+pub struct EditorLayout {
+    pub win_w: i32
+    pub win_h: i32
+    pub tool_font_px: u32
+    pub tool_rects: [enquadre.raster.RectI; 12]
+    pub action_rects: [enquadre.raster.RectI; 5]
+    pub swatch_rects: [enquadre.raster.RectI; 7]
+    pub width_rects: [enquadre.raster.RectI; 3]
+    pub sep_widths_x: i32
+    pub sep_text_x: i32
+    pub text_pill_rect: enquadre.raster.RectI
+    pub img_rect: enquadre.raster.RectI
+}
+
+/// Complete mutable state of the screenshot editor.
+pub struct EditorState {
+    pub base: image.Image
+    pub rendered: Option<image.Image> = .None
+    pub tool: enquadre.raster.Tool = .Select
+    pub color: enquadre.raster.Rgba = enquadre.raster.Rgba.rgb(0xE5, 0x48, 0x4D)
+    pub stroke_width: i32 = 6
+    pub framed: bool = false
+    pub annotations: Vec<enquadre.raster.Annotation> = []
+    pub undo_ops: Vec<HistoryOp> = []
+    pub redo_ops: Vec<HistoryOp> = []
+    pub next_step: u32 = 1u32
+    pub text_buf: str = ""
+    pub drag: Option<DragState> = .None
+    pub render_dirty: bool = false
+    pub frame_dirty: bool = true
+    pub status_msg: str = "Listo"
+    pub pending_actions: Vec<EditorAction> = []
+    pub win_w: i32 = 860
+    pub win_h: i32 = 560
+    pub cursor_x: i32 = -1
+    pub cursor_y: i32 = -1
+    pub hover: HoverTarget = .None
+    pub quit: bool = false
+}
+
+priv const TOP_BAR_H: i32 = 44
+priv const SUB_BAR_H: i32 = 36
+priv const STATUS_BAR_H: i32 = 28
+priv const CANVAS_MARGIN: i32 = 16
+priv const FRAME_PAD_PX: i32 = 24
+priv const CHROME_W_U32: u32 = 32u32
+priv const CHROME_H_U32: u32 = 140u32
+
+/// Palette swatches offered in the secondary options strip.
+pub fn palette_swatches() -> [enquadre.raster.Rgba; 7] {
+    [
+        enquadre.raster.Rgba.rgb(0xE5, 0x48, 0x4D), // Crimson
+        enquadre.raster.Rgba.rgb(0xF5, 0xA5, 0x24), // Amber
+        enquadre.raster.Rgba.rgb(0x30, 0xA4, 0x6C), // Green
+        enquadre.raster.Rgba.rgb(0x3B, 0x82, 0xF6), // Blue
+        enquadre.raster.Rgba.rgb(0xF4, 0xF5, 0xF7), // White
+        enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17), // Charcoal
+        enquadre.raster.Rgba.rgb(0xD6, 0x40, 0x9F), // Magenta
+    ]
+}
+
+priv fn tool_list() -> [enquadre.raster.Tool; 12] {
+    [
+        .Select,
+        .Pen,
+        .Highlight,
+        .Arrow,
+        .Rect,
+        .RedactPixels,
+        .RedactBlack,
+        .Spotlight,
+        .Step,
+        .Text,
+        .Eyedropper,
+        .Crop,
+    ]
+}
+
+priv fn tool_labels() -> [str; 12] {
+    [
+        "Sel",
+        "Lápiz",
+        "Resalt",
+        "Flecha",
+        "Rect",
+        "Pixel",
+        "Tapar",
+        "Foco",
+        "Paso",
+        "Texto",
+        "Color",
+        "Recorte",
+    ]
+}
+
+priv fn action_labels() -> [str; 5] {
+    [
+        "Marco",
+        "Deshacer",
+        "Rehacer",
+        "Copiar",
+        "Guardar",
+    ]
+}
+
+priv fn width_labels() -> [str; 3] {
+    ["S", "M", "L"]
+}
+
+priv fn width_values() -> [i32; 3] {
+    [3, 6, 11]
+}
+
+/// Compute initial window dimensions clamped to `[860..1440] x [560..900]`.
+pub fn compute_window_size(img_w: u32, img_h: u32) -> (u32, u32) {
+    let raw_w = img_w.saturating_add(CHROME_W_U32)
+    let raw_h = img_h.saturating_add(CHROME_H_U32)
+    let win_w = std.num.clamp(raw_w, 860u32, 1440u32)
+    let win_h = std.num.clamp(raw_h, 560u32, 900u32)
+    (win_w, win_h)
+}
+
+/// Fit an image of `(img_w, img_h)` inside `(avail_w, avail_h)` preserving aspect ratio.
+pub fn fit_image_size(img_w: u32, img_h: u32, avail_w: i32, avail_h: i32) -> (i32, i32) {
+    if img_w == 0u32 || img_h == 0u32 || avail_w <= 1 || avail_h <= 1 {
+        return (1, 1)
+    }
+    let fw = img_w.to_f64()
+    let fh = img_h.to_f64()
+    let scale = std.f64.min(avail_w.to_f64() / fw, avail_h.to_f64() / fh)
+    let w = std.num.clamp((fw * scale).round().to_i32(), 1, avail_w)
+    let h = std.num.clamp((fh * scale).round().to_i32(), 1, avail_h)
+    (w, h)
+}
+
+/// Human-readable Spanish display name for a tool.
+pub fn tool_name(tool: enquadre.raster.Tool) -> str {
+    match tool {
+        .Select => "Selección"
+        .Pen => "Lápiz"
+        .Highlight => "Resaltador"
+        .Arrow => "Flecha"
+        .Rect => "Rectángulo"
+        .RedactPixels => "Pixelar"
+        .RedactBlack => "Tapar"
+        .Spotlight => "Foco"
+        .Step => "Paso"
+        .Text => "Texto"
+        .Eyedropper => "Cuentagotas"
+        .Crop => "Recorte"
+    }
+}
+
+/// Approximate deterministic label widths for pure unit tests without FreeType.
+pub fn default_label_metrics() -> LabelMetrics {
+    LabelMetrics {
+        font_px: 12u32,
+        tool_w: [18, 30, 36, 38, 26, 28, 32, 28, 28, 32, 30, 44],
+        action_w: [36, 54, 46, 38, 46],
+        width_w: [8, 10, 8],
+    }
+}
+
+/// Choose `normal` metrics when all 17 toolbar pills fit within `win_w`, otherwise `compact`.
+pub fn select_metrics(win_w: i32, normal: LabelMetrics, compact: LabelMetrics) -> LabelMetrics {
+    let sum = 0
+    for i in 0u64..12u64 {
+        sum += normal.tool_w[i]
+    }
+    for i in 0u64..5u64 {
+        sum += normal.action_w[i]
+    }
+    // Minimum width at pad_x=3, gap=2, margin_x=8, center_gap=6: 17*6 + 15*2 + 16 + 6 = 154
+    if sum + 154 <= win_w {
+        normal
+    } else {
+        compact
+    }
+}
+
+/// Measure all toolbar label widths via FreeType at `font_px`.
+pub fn measure_label_metrics(font_px: u32) -> LabelMetrics needs { enquadre.wl_window.WlHost } {
+    let t_lbl = tool_labels()
+    let a_lbl = action_labels()
+    let w_lbl = width_labels()
+    let tw: [i32; 12] = [0; 12]
+    for i in 0u64..12u64 {
+        let m = enquadre.wl_window.measure_text(t_lbl[i], font_px).to_i32()
+        tw[i] = if m > 0 { m } else { 24 }
+    }
+    let aw: [i32; 5] = [0; 5]
+    for i in 0u64..5u64 {
+        let m = enquadre.wl_window.measure_text(a_lbl[i], font_px).to_i32()
+        aw[i] = if m > 0 { m } else { 36 }
+    }
+    let ww: [i32; 3] = [0; 3]
+    for i in 0u64..3u64 {
+        let m = enquadre.wl_window.measure_text(w_lbl[i], font_px).to_i32()
+        ww[i] = if m > 0 { m } else { 8 }
+    }
+    LabelMetrics { font_px, tool_w: tw, action_w: aw, width_w: ww }
+}
+
+/// Initialize editor state from an initial captured image without duplicating pixel buffers.
+pub fn EditorState.new(move initial: image.Image) -> EditorState {
+    let (ww, wh) = compute_window_size(initial.w, initial.h)
+    EditorState {
+        base: move initial,
+        rendered: .None,
+        render_dirty: false,
+        frame_dirty: true,
+        win_w: ww.to_i32(),
+        win_h: wh.to_i32(),
+    }
+}
+
+/// Number of undoable operations currently on the stack.
+pub fn EditorState.undo_count(s: EditorState) -> u64 {
+    s.undo_ops.len()
+}
+
+/// Number of redoable operations currently on the stack.
+pub fn EditorState.redo_count(s: EditorState) -> u64 {
+    s.redo_ops.len()
+}
+
+/// Dimensions `(w, h)` of the active output image (`rendered` when present, else `base`).
+pub fn EditorState.active_dims(s: EditorState) -> (u32, u32) {
+    match s.rendered {
+        .Some(img) => (img.w, img.h)
+        .None => (s.base.w, s.base.h)
+    }
+}
+
+/// Expected display dimensions accounting for optional frame padding (even before `sync_rendered`).
+pub fn EditorState.display_dims(s: EditorState) -> (u32, u32) {
+    if s.framed {
+        let pad2 = (FRAME_PAD_PX * 2).to_u32()
+        (s.base.w + pad2, s.base.h + pad2)
+    } else {
+        (s.base.w, s.base.h)
+    }
+}
+
+/// Sample a pixel from the active output image (`rendered` when present, else `base`).
+pub fn EditorState.sample_rendered(s: EditorState, x: i32, y: i32) -> enquadre.raster.Rgba {
+    match s.rendered {
+        .Some(img) => enquadre.raster.sample_pixel(img, x, y)
+        .None => enquadre.raster.sample_pixel(s.base, x, y)
+    }
+}
+
+/// Re-composite `rendered` from `base`, `annotations`, and `framed` when `render_dirty` is set.
+/// Drops `rendered` to `.None` whenever `annotations` is empty and `framed` is false.
+pub fn EditorState.sync_rendered(mut s: EditorState) {
+    if !s.render_dirty {
+        return
+    }
+    // Drop previous rendered buffer before allocating a new one to avoid peak memory spikes.
+    s.rendered = .None
+    if !s.annotations.is_empty() {
+        s.rendered = .Some(enquadre.raster.render_annotations(s.base, s.annotations.view_of(), s.framed))
+    } else if s.framed {
+        // Avoid the extra base clone inside render_annotations when only framing base.
+        s.rendered = .Some(enquadre.raster.apply_frame(s.base, FRAME_PAD_PX, 12))
+    }
+    s.render_dirty = false
+}
+
+/// Drain queued host actions in FIFO order.
+pub fn EditorState.drain_actions(mut s: EditorState) -> Vec<EditorAction> {
+    std.mem.replace(mut s.pending_actions, [])
+}
+
+priv fn clone_active_image(s: EditorState) -> image.Image {
+    match s.rendered {
+        .Some(img) => enquadre.raster.clone_image(img)
+        .None => enquadre.raster.clone_image(s.base)
+    }
+}
+
+priv fn mark_render_dirty(mut s: EditorState) {
+    if s.annotations.is_empty() && !s.framed {
+        s.rendered = .None
+    }
+    s.render_dirty = true
+    s.frame_dirty = true
+}
+
+priv fn take_actions_for_pop(mut s: EditorState) -> Vec<EditorAction> {
+    let raw = std.mem.replace(mut s.pending_actions, [])
+    let rev: Vec<EditorAction> = []
+    while !raw.is_empty() {
+        let act = try { raw.pop()? } catch { NotFound { .. } => break }
+        rev.push(move act)
+    }
+    rev
+}
+
+priv fn rect_contains(r: enquadre.raster.RectI, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Compute all control rects and the centered aspect-fitted image rect for the current window size.
+pub fn compute_layout(s: EditorState, metrics: LabelMetrics) -> EditorLayout {
+    let win_w = std.num.max(320, s.win_w)
+    let win_h = std.num.max(240, s.win_h)
+    let margin_x = 8
+
+    // Choose horizontal pill padding and gap so all 12 tools + 5 actions never overlap even at 760px.
+    let raw_tool_sum = 0
+    for i in 0u64..12u64 {
+        raw_tool_sum += metrics.tool_w[i]
+    }
+    let raw_act_sum = 0
+    for i in 0u64..5u64 {
+        raw_act_sum += metrics.action_w[i]
+    }
+    let pad_x = 7
+    let gap = 4
+    let need_default = raw_tool_sum + raw_act_sum + 17 * (pad_x * 2) + 15 * gap + margin_x * 2 + 12
+    if need_default > win_w {
+        pad_x = 5
+        gap = 4
+        let need_med = raw_tool_sum + raw_act_sum + 17 * (pad_x * 2) + 15 * gap + margin_x * 2 + 10
+        if need_med > win_w {
+            pad_x = 4
+            gap = 3
+            let need_tight = raw_tool_sum + raw_act_sum + 17 * (pad_x * 2) + 15 * gap + margin_x * 2 + 8
+            if need_tight > win_w {
+                pad_x = 3
+                gap = 2
+            }
+        }
+    }
+
+    let zero_r = enquadre.raster.RectI { x: 0, y: 0, w: 0, h: 0 }
+    let tool_rects: [enquadre.raster.RectI; 12] = [zero_r; 12]
+    let cur_x = margin_x
+    for i in 0u64..12u64 {
+        let pw = metrics.tool_w[i] + pad_x * 2
+        tool_rects[i] = enquadre.raster.RectI { x: cur_x, y: 8, w: pw, h: 28 }
+        cur_x += pw + gap
+    }
+    let left_end = cur_x - gap
+
+    let action_rects: [enquadre.raster.RectI; 5] = [zero_r; 5]
+    let total_act_w = 0
+    for i in 0u64..5u64 {
+        total_act_w += metrics.action_w[i] + pad_x * 2
+        if i > 0u64 {
+            total_act_w += gap
+        }
+    }
+    let act_x = std.num.max(left_end + 6, win_w - margin_x - total_act_w)
+    for i in 0u64..5u64 {
+        let pw = metrics.action_w[i] + pad_x * 2
+        action_rects[i] = enquadre.raster.RectI { x: act_x, y: 8, w: pw, h: 28 }
+        act_x += pw + gap
+    }
+
+    // Secondary strip (y = 44..80): 7 swatches (20x20), divider, 3 stroke buttons (S/M/L), optional text pill.
+    let swatch_rects: [enquadre.raster.RectI; 7] = [zero_r; 7]
+    let sx = 12
+    for i in 0u64..7u64 {
+        swatch_rects[i] = enquadre.raster.RectI { x: sx, y: 52, w: 20, h: 20 }
+        sx += 26
+    }
+    let sep_widths_x = sx + 6
+
+    let width_rects: [enquadre.raster.RectI; 3] = [zero_r; 3]
+    let wx = sep_widths_x + 12
+    for i in 0u64..3u64 {
+        let bw = std.num.max(26, metrics.width_w[i] + 16)
+        width_rects[i] = enquadre.raster.RectI { x: wx, y: 50, w: bw, h: 24 }
+        wx += bw + 4
+    }
+    let sep_text_x = wx + 8
+    let text_x = sep_text_x + 12
+    let text_max_w = std.num.max(80, win_w - text_x - 12)
+    let est_text_w = 72 + s.text_buf.len().to_i32() * 8
+    let text_w = std.num.clamp(est_text_w, 120, text_max_w)
+    let text_pill_rect = enquadre.raster.RectI { x: text_x, y: 49, w: text_w, h: 26 }
+
+    // Center viewport (y = 80 .. win_h - 28) with 16px margin on all sides.
+    let vp_top = TOP_BAR_H + SUB_BAR_H
+    let vp_bot = win_h - STATUS_BAR_H
+    let avail_w = std.num.max(1, win_w - CANVAS_MARGIN * 2)
+    let avail_h = std.num.max(1, (vp_bot - vp_top) - CANVAS_MARGIN * 2)
+    let (img_w, img_h) = s.display_dims()
+    let (disp_w, disp_h) = fit_image_size(img_w, img_h, avail_w, avail_h)
+    let img_x = CANVAS_MARGIN + (avail_w - disp_w) / 2
+    let img_y = vp_top + CANVAS_MARGIN + (avail_h - disp_h) / 2
+    let img_rect = enquadre.raster.RectI { x: img_x, y: img_y, w: disp_w, h: disp_h }
+
+    EditorLayout {
+        win_w,
+        win_h,
+        tool_font_px: metrics.font_px,
+        tool_rects,
+        action_rects,
+        swatch_rects,
+        width_rects,
+        sep_widths_x,
+        sep_text_x,
+        text_pill_rect,
+        img_rect,
+    }
+}
+
+/// Hit-test chrome buttons and swatches at window coordinate `(x, y)`.
+pub fn hit_test(layout: EditorLayout, x: i32, y: i32) -> HoverTarget {
+    if y >= 0 && y < TOP_BAR_H {
+        for i in 0u64..12u64 {
+            if rect_contains(layout.tool_rects[i], x, y) {
+                return HoverTarget.Tool { idx: i }
+            }
+        }
+        for i in 0u64..5u64 {
+            if rect_contains(layout.action_rects[i], x, y) {
+                return HoverTarget.Action { idx: i }
+            }
+        }
+        return .None
+    }
+    if y >= TOP_BAR_H && y < TOP_BAR_H + SUB_BAR_H {
+        for i in 0u64..7u64 {
+            if rect_contains(layout.swatch_rects[i], x, y) {
+                return HoverTarget.Swatch { idx: i }
+            }
+        }
+        for i in 0u64..3u64 {
+            if rect_contains(layout.width_rects[i], x, y) {
+                return HoverTarget.Width { idx: i }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Determine the Wayland cursor shape for `(x, y)` in the current editor state.
+pub fn desired_cursor(s: EditorState, layout: EditorLayout, x: i32, y: i32) -> u32 {
+    if hit_test(layout, x, y) != .None {
+        return enquadre.wl_window.CURSOR_POINTER
+    }
+    if rect_contains(layout.img_rect, x, y) {
+        return match s.tool {
+            .Select => enquadre.wl_window.CURSOR_DEFAULT
+            .Text => enquadre.wl_window.CURSOR_TEXT
+            _ => enquadre.wl_window.CURSOR_CROSSHAIR
+        }
+    }
+    enquadre.wl_window.CURSOR_DEFAULT
+}
+
+priv fn text_scale_for_width(w: i32) -> i32 {
+    if w <= 3 {
+        2
+    } else if w <= 7 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn window_to_rendered_px(
+    wx: i32,
+    wy: i32,
+    img_rect: enquadre.raster.RectI,
+    img_w: u32,
+    img_h: u32,
+    inclusive_end: bool,
+) -> enquadre.raster.PtI {
+    if img_rect.w <= 0 || img_rect.h <= 0 || img_w == 0u32 || img_h == 0u32 {
+        return enquadre.raster.PtI { x: 0, y: 0 }
+    }
+    let lx = (wx - img_rect.x).to_f64()
+    let ly = (wy - img_rect.y).to_f64()
+    let fx = (lx / img_rect.w.to_f64()) * img_w.to_f64()
+    let fy = (ly / img_rect.h.to_f64()) * img_h.to_f64()
+    let rx = if inclusive_end { fx.round().to_i32() } else { fx.floor().to_i32() }
+    let ry = if inclusive_end { fy.round().to_i32() } else { fy.floor().to_i32() }
+    let max_x = if inclusive_end { img_w.to_i32() } else { img_w.to_i32() - 1 }
+    let max_y = if inclusive_end { img_h.to_i32() } else { img_h.to_i32() - 1 }
+    enquadre.raster.PtI {
+        x: std.num.clamp(rx, 0, max_x),
+        y: std.num.clamp(ry, 0, max_y),
+    }
+}
+
+/// Map a window coordinate `(wx, wy)` to a clamped base-image pixel coordinate,
+/// subtracting frame padding when `s.framed` is active.
+pub fn window_to_base_px(
+    s: EditorState,
+    img_rect: enquadre.raster.RectI,
+    wx: i32,
+    wy: i32,
+    inclusive_end: bool,
+) -> enquadre.raster.PtI {
+    if s.base.w == 0u32 || s.base.h == 0u32 {
+        return enquadre.raster.PtI { x: 0, y: 0 }
+    }
+    let pad = if s.framed { FRAME_PAD_PX } else { 0 }
+    let rw = s.base.w + (pad * 2).to_u32()
+    let rh = s.base.h + (pad * 2).to_u32()
+    let rpt = window_to_rendered_px(wx, wy, img_rect, rw, rh, inclusive_end)
+    let max_x = if inclusive_end { s.base.w.to_i32() } else { s.base.w.to_i32() - 1 }
+    let max_y = if inclusive_end { s.base.h.to_i32() } else { s.base.h.to_i32() - 1 }
+    enquadre.raster.PtI {
+        x: std.num.clamp(rpt.x - pad, 0, max_x),
+        y: std.num.clamp(rpt.y - pad, 0, max_y),
+    }
+}
+
+priv fn base_px_to_window(
+    s: EditorState,
+    img_rect: enquadre.raster.RectI,
+    px: i32,
+    py: i32,
+) -> enquadre.raster.PtI {
+    let pad = if s.framed { FRAME_PAD_PX.to_f64() } else { 0.0 }
+    let rw = s.base.w.to_f64() + pad * 2.0
+    let rh = s.base.h.to_f64() + pad * 2.0
+    if rw <= 0.0 || rh <= 0.0 {
+        return enquadre.raster.PtI { x: img_rect.x, y: img_rect.y }
+    }
+    let fx = img_rect.x.to_f64() + ((px.to_f64() + pad) / rw) * img_rect.w.to_f64()
+    let fy = img_rect.y.to_f64() + ((py.to_f64() + pad) / rh) * img_rect.h.to_f64()
+    enquadre.raster.PtI { x: fx.round().to_i32(), y: fy.round().to_i32() }
+}
+
+priv fn pop_last_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let cut = s.floor_char_boundary(s.len() - 1u64)
+    let out = ""
+    out.push(s[0u64..cut])
+    out
+}
+
+priv fn push_codepoint_utf8(mut buf: str, cp: u32) {
+    if cp < 0x20u32 || cp == 0x7Fu32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return
+    }
+    if cp <= 0x7Fu32 {
+        let b: [u8; 1] = [cp.to_u8()]
+        buf.push(std.text.from_utf8_slice(b) ?? "")
+    } else if cp <= 0x7FFu32 {
+        let b: [u8; 2] = [
+            (0xC0u32 | (cp >> 6u32)).to_u8(),
+            (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+        ]
+        buf.push(std.text.from_utf8_slice(b) ?? "")
+    } else if cp <= 0xFFFFu32 {
+        let b: [u8; 3] = [
+            (0xE0u32 | (cp >> 12u32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+        ]
+        buf.push(std.text.from_utf8_slice(b) ?? "")
+    } else {
+        let b: [u8; 4] = [
+            (0xF0u32 | (cp >> 18u32)).to_u8(),
+            (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+        ]
+        buf.push(std.text.from_utf8_slice(b) ?? "")
+    }
+}
+
+priv fn commit_annotation(mut s: EditorState, move ann: enquadre.raster.Annotation, prev_next_step: u32) {
+    s.annotations.push(move ann)
+    s.undo_ops.push(HistoryOp.AnnotationAdded { prev_next_step })
+    s.redo_ops.clear()
+    mark_render_dirty(mut s)
+}
+
+priv fn set_tool(mut s: EditorState, tool: enquadre.raster.Tool) {
+    s.drag = .None
+    s.tool = tool
+    s.status_msg = "Herramienta: ${tool_name(tool)}"
+    s.frame_dirty = true
+}
+
+priv fn toggle_frame(mut s: EditorState) {
+    s.framed = !s.framed
+    mark_render_dirty(mut s)
+    s.status_msg = if s.framed { "Marco activado" } else { "Marco desactivado" }
+}
+
+priv fn perform_undo(mut s: EditorState) {
+    s.drag = .None
+    let op = try { s.undo_ops.pop()? } catch { NotFound { .. } => {
+        s.status_msg = "Nada que deshacer"
+        s.frame_dirty = true
+        return
+    } }
+    match move op {
+        HistoryOp.AnnotationAdded { prev_next_step } => {
+            let item = try { s.annotations.pop()? } catch { NotFound { .. } => return }
+            let next_step_after = s.next_step
+            s.next_step = prev_next_step
+            s.redo_ops.push(HistoryOp.AnnotationRemoved { item: move item, next_step_after })
+            mark_render_dirty(mut s)
+            s.status_msg = "Deshecho"
+        }
+        HistoryOp.CropSnapshot { base, annotations, next_step } => {
+            let cur_base = std.mem.replace(mut s.base, move base)
+            let cur_anns = std.mem.replace(mut s.annotations, move annotations)
+            let cur_step = s.next_step
+            s.next_step = next_step
+            s.redo_ops.push(HistoryOp.CropSnapshot {
+                base: move cur_base,
+                annotations: move cur_anns,
+                next_step: cur_step,
+            })
+            mark_render_dirty(mut s)
+            s.status_msg = "Recorte deshecho (${s.base.w}x${s.base.h})"
+        }
+        HistoryOp.AnnotationRemoved { .. } => {}
+    }
+}
+
+priv fn perform_redo(mut s: EditorState) {
+    s.drag = .None
+    let op = try { s.redo_ops.pop()? } catch { NotFound { .. } => {
+        s.status_msg = "Nada que rehacer"
+        s.frame_dirty = true
+        return
+    } }
+    match move op {
+        HistoryOp.AnnotationRemoved { item, next_step_after } => {
+            let prev_next_step = s.next_step
+            s.next_step = next_step_after
+            s.annotations.push(move item)
+            s.undo_ops.push(HistoryOp.AnnotationAdded { prev_next_step })
+            mark_render_dirty(mut s)
+            s.status_msg = "Rehecho"
+        }
+        HistoryOp.CropSnapshot { base, annotations, next_step } => {
+            let cur_base = std.mem.replace(mut s.base, move base)
+            let cur_anns = std.mem.replace(mut s.annotations, move annotations)
+            let cur_step = s.next_step
+            s.next_step = next_step
+            s.undo_ops.push(HistoryOp.CropSnapshot {
+                base: move cur_base,
+                annotations: move cur_anns,
+                next_step: cur_step,
+            })
+            mark_render_dirty(mut s)
+            s.status_msg = "Recorte rehecho (${s.base.w}x${s.base.h})"
+        }
+        HistoryOp.AnnotationAdded { .. } => {}
+    }
+}
+
+priv fn trigger_copy(mut s: EditorState) {
+    s.sync_rendered()
+    let snapshot = clone_active_image(s)
+    s.pending_actions.push(EditorAction.Copy { img: move snapshot })
+    s.status_msg = "Copiado al portapapeles"
+    s.frame_dirty = true
+}
+
+priv fn trigger_save(mut s: EditorState) {
+    s.sync_rendered()
+    let snapshot = clone_active_image(s)
+    s.pending_actions.push(EditorAction.Save { img: move snapshot })
+    s.status_msg = "Guardado"
+    s.frame_dirty = true
+}
+
+priv fn handle_escape(mut s: EditorState) {
+    if s.drag.is_some() {
+        s.drag = .None
+        s.status_msg = "Operación cancelada"
+        s.frame_dirty = true
+    } else if s.tool == .Text && !s.text_buf.is_empty() {
+        s.text_buf = ""
+        s.status_msg = "Texto borrado"
+        s.frame_dirty = true
+    } else if s.tool != .Select {
+        s.tool = .Select
+        s.status_msg = "Herramienta: Selección"
+        s.frame_dirty = true
+    } else {
+        s.quit = true
+    }
+}
+
+priv fn finish_drag(mut s: EditorState, end_pt: enquadre.raster.PtI) {
+    let opt = std.mem.replace(mut s.drag, .None)
+    let .Some(drag) = move opt else { return }
+    let x0 = drag.start.x
+    let y0 = drag.start.y
+    let x1 = end_pt.x
+    let y1 = end_pt.y
+    s.frame_dirty = true
+    match drag.tool {
+        .Pen => {
+            let pts = drag.points
+            if pts.is_empty() || pts[pts.len() - 1u64] != end_pt {
+                pts.push(end_pt)
+            }
+            let prev_step = s.next_step
+            commit_annotation(
+                mut s,
+                enquadre.raster.Annotation.Pen { points: move pts, color: s.color, width: s.stroke_width },
+                prev_step,
+            )
+            s.status_msg = "Trazo agregado"
+        }
+        .Highlight => {
+            let pts = drag.points
+            if pts.is_empty() || pts[pts.len() - 1u64] != end_pt {
+                pts.push(end_pt)
+            }
+            let hl_color = enquadre.raster.Rgba.rgba(s.color.r, s.color.g, s.color.b, 96u8)
+            let prev_step = s.next_step
+            commit_annotation(
+                mut s,
+                enquadre.raster.Annotation.Highlight {
+                    points: move pts,
+                    color: hl_color,
+                    width: s.stroke_width * 3,
+                },
+                prev_step,
+            )
+            s.status_msg = "Resaltado agregado"
+        }
+        .Arrow => {
+            if x0 != x1 || y0 != y1 {
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.Arrow {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        color: s.color,
+                        width: s.stroke_width,
+                    },
+                    prev_step,
+                )
+                s.status_msg = "Flecha agregada"
+            }
+        }
+        .Rect => {
+            let r = enquadre.raster.RectI.from_points(x0, y0, x1, y1)
+            if !enquadre.raster.RectI.is_empty(r) {
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.Rect { rect: r, color: s.color, width: s.stroke_width },
+                    prev_step,
+                )
+                s.status_msg = "Rectángulo agregado"
+            }
+        }
+        .RedactPixels => {
+            let r = enquadre.raster.RectI.from_points(x0, y0, x1, y1)
+            if !enquadre.raster.RectI.is_empty(r) {
+                let block = std.num.max(8, s.stroke_width * 2)
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.RedactPixels { rect: r, block },
+                    prev_step,
+                )
+                s.status_msg = "Región pixelada"
+            }
+        }
+        .RedactBlack => {
+            let r = enquadre.raster.RectI.from_points(x0, y0, x1, y1)
+            if !enquadre.raster.RectI.is_empty(r) {
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.RedactBlack { rect: r },
+                    prev_step,
+                )
+                s.status_msg = "Región tapada"
+            }
+        }
+        .Spotlight => {
+            let r = enquadre.raster.RectI.from_points(x0, y0, x1, y1)
+            if !enquadre.raster.RectI.is_empty(r) {
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.Spotlight { rect: r },
+                    prev_step,
+                )
+                s.status_msg = "Foco aplicado"
+            }
+        }
+        .Crop => {
+            let raw_r = enquadre.raster.RectI.from_points(x0, y0, x1, y1)
+            let clamped = enquadre.raster.RectI.clamp(raw_r, s.base.w.to_i32(), s.base.h.to_i32())
+            if clamped.w >= 4 && clamped.h >= 4 {
+                let cropped = if s.annotations.is_empty() {
+                    enquadre.raster.crop_image(s.base, clamped)
+                } else if !s.render_dirty && !s.framed {
+                    match s.rendered {
+                        .Some(rendered_img) => enquadre.raster.crop_image(rendered_img, clamped)
+                        .None => {
+                            let flat = enquadre.raster.render_annotations(s.base, s.annotations.view_of(), false)
+                            enquadre.raster.crop_image(flat, clamped)
+                        }
+                    }
+                } else {
+                    let flat = enquadre.raster.render_annotations(s.base, s.annotations.view_of(), false)
+                    enquadre.raster.crop_image(flat, clamped)
+                }
+                let new_w = cropped.w
+                let new_h = cropped.h
+                let prev_base = std.mem.replace(mut s.base, move cropped)
+                let prev_anns = std.mem.replace(mut s.annotations, [])
+                s.rendered = .None
+                let prev_step = s.next_step
+                s.next_step = 1u32
+                s.undo_ops.push(HistoryOp.CropSnapshot {
+                    base: move prev_base,
+                    annotations: move prev_anns,
+                    next_step: prev_step,
+                })
+                s.redo_ops.clear()
+                mark_render_dirty(mut s)
+                s.status_msg = "Recortado a ${new_w}x${new_h}"
+            } else {
+                s.status_msg = "Recorte demasiado pequeño"
+            }
+        }
+        .Select | .Step | .Text | .Eyedropper => {}
+    }
+}
+
+priv fn uses_inclusive_edge(tool: enquadre.raster.Tool) -> bool {
+    tool == .Crop || tool == .Rect || tool == .RedactPixels || tool == .RedactBlack || tool == .Spotlight
+}
+
+priv fn handle_canvas_down(mut s: EditorState, img_rect: enquadre.raster.RectI, wx: i32, wy: i32) {
+    match s.tool {
+        .Select => {}
+        .Step => {
+            let pt = window_to_base_px(s, img_rect, wx, wy, false)
+            let num = s.next_step
+            let radius = std.num.max(12, s.stroke_width * 2 + 8)
+            s.next_step += 1u32
+            commit_annotation(
+                mut s,
+                enquadre.raster.Annotation.Step {
+                    x: pt.x,
+                    y: pt.y,
+                    num,
+                    color: s.color,
+                    radius,
+                },
+                num,
+            )
+            s.status_msg = "Paso #$num"
+        }
+        .Text => {
+            if s.text_buf.is_empty() {
+                s.status_msg = "Escribe texto antes de hacer clic"
+                s.frame_dirty = true
+            } else {
+                let pt = window_to_base_px(s, img_rect, wx, wy, false)
+                let label = std.mem.replace(mut s.text_buf, "")
+                let scale = text_scale_for_width(s.stroke_width)
+                let prev_step = s.next_step
+                commit_annotation(
+                    mut s,
+                    enquadre.raster.Annotation.Text {
+                        x: pt.x,
+                        y: pt.y,
+                        text: move label,
+                        color: s.color,
+                        scale,
+                    },
+                    prev_step,
+                )
+                s.status_msg = "Texto agregado"
+            }
+        }
+        .Eyedropper => {
+            s.sync_rendered()
+            let (rw, rh) = s.active_dims()
+            let rpt = window_to_rendered_px(wx, wy, img_rect, rw, rh, false)
+            let sampled = s.sample_rendered(rpt.x, rpt.y)
+            s.color = sampled
+            s.pending_actions.push(EditorAction.PickHex { color: sampled })
+            s.status_msg = "Color ${enquadre.raster.rgba_to_hex(sampled)}"
+            s.frame_dirty = true
+        }
+        .Pen | .Highlight | .Arrow | .Rect | .RedactPixels | .RedactBlack | .Spotlight | .Crop => {
+            let inc = uses_inclusive_edge(s.tool)
+            let pt = window_to_base_px(s, img_rect, wx, wy, inc)
+            let pts: Vec<enquadre.raster.PtI> = []
+            if s.tool == .Pen || s.tool == .Highlight {
+                pts.push(pt)
+            }
+            s.drag = .Some(DragState {
+                tool: s.tool,
+                start: pt,
+                current: pt,
+                points: move pts,
+            })
+            s.frame_dirty = true
+        }
+    }
+}
+
+priv fn handle_key_down(mut s: EditorState, key: i32, cp: u32, mods: i32) {
+    let has_ctrl = (mods & enquadre.wl_window.MOD_CTRL) != 0
+    let has_shift = (mods & enquadre.wl_window.MOD_SHIFT) != 0
+    let has_alt = (mods & enquadre.wl_window.MOD_ALT) != 0
+    let has_super = (mods & enquadre.wl_window.MOD_SUPER) != 0
+
+    if key == enquadre.wl_window.KEY_ESC {
+        handle_escape(mut s)
+        return
+    }
+
+    // Normalize ASCII letters to lowercase for shortcut matching.
+    let lo_key = if key >= 65 && key <= 90 { key + 32 } else { key }
+
+    if has_ctrl && !has_alt && !has_super {
+        if lo_key == 122 { // 'z'
+            if has_shift {
+                perform_redo(mut s)
+            } else {
+                perform_undo(mut s)
+            }
+            return
+        }
+        if lo_key == 121 && !has_shift { // 'y'
+            perform_redo(mut s)
+            return
+        }
+        if lo_key == 99 && !has_shift { // 'c'
+            trigger_copy(mut s)
+            return
+        }
+        if lo_key == 115 && !has_shift { // 's'
+            trigger_save(mut s)
+            return
+        }
+        return
+    }
+
+    if has_alt || has_super {
+        return
+    }
+
+    if s.tool == .Text {
+        if key == enquadre.wl_window.KEY_BACKSPACE {
+            if !s.text_buf.is_empty() {
+                s.text_buf = pop_last_char(s.text_buf)
+                s.frame_dirty = true
+            }
+            return
+        }
+        if cp >= 32u32 && cp != 127u32 {
+            push_codepoint_utf8(mut s.text_buf, cp)
+            s.frame_dirty = true
+            return
+        }
+        if cp == 0u32 && key >= 32 && key <= 126 {
+            push_codepoint_utf8(mut s.text_buf, key.to_u32())
+            s.frame_dirty = true
+        }
+        return
+    }
+
+    // Single-key tool & frame shortcuts when not typing in Tool.Text.
+    match lo_key {
+        49 => set_tool(mut s, .Select)       // '1'
+        50 => set_tool(mut s, .Pen)          // '2'
+        51 => set_tool(mut s, .Highlight)    // '3'
+        52 => set_tool(mut s, .Arrow)        // '4'
+        53 => set_tool(mut s, .Rect)         // '5'
+        54 => set_tool(mut s, .RedactPixels) // '6'
+        55 => set_tool(mut s, .RedactBlack)  // '7'
+        56 => set_tool(mut s, .Spotlight)    // '8'
+        57 => set_tool(mut s, .Step)         // '9'
+        116 => set_tool(mut s, .Text)        // 't'
+        105 => set_tool(mut s, .Eyedropper)  // 'i'
+        120 => set_tool(mut s, .Crop)        // 'x'
+        102 => toggle_frame(mut s)           // 'f'
+        _ => {}
+    }
+}
+
+/// Apply one `WlEvent` to `EditorState` against the current `EditorLayout`.
+pub fn handle_event(mut s: EditorState, layout: EditorLayout, ev: enquadre.wl_window.WlEvent) {
+    match ev {
+        enquadre.wl_window.WlEvent.MouseMove { x, y } => {
+            s.cursor_x = x
+            s.cursor_y = y
+            let new_hover = hit_test(layout, x, y)
+            if new_hover != s.hover {
+                s.hover = new_hover
+                s.frame_dirty = true
+            }
+            let opt = std.mem.replace(mut s.drag, .None)
+            if opt is .Some(drag) {
+                let inc = uses_inclusive_edge(drag.tool)
+                let pt = window_to_base_px(s, layout.img_rect, x, y, inc)
+                drag.current = pt
+                if drag.tool == .Pen || drag.tool == .Highlight {
+                    let n = drag.points.len()
+                    if n == 0u64 || drag.points[n - 1u64] != pt {
+                        drag.points.push(pt)
+                    }
+                }
+                s.drag = .Some(move drag)
+                s.frame_dirty = true
+            }
+        }
+        enquadre.wl_window.WlEvent.MouseDown { x, y, button, .. } => {
+            s.cursor_x = x
+            s.cursor_y = y
+            if button == 2 && s.drag.is_some() {
+                s.drag = .None
+                s.status_msg = "Operación cancelada"
+                s.frame_dirty = true
+                return
+            }
+            if button != 1 {
+                return
+            }
+            let target = hit_test(layout, x, y)
+            s.hover = target
+            match target {
+                HoverTarget.Tool { idx } => {
+                    let tools = tool_list()
+                    if idx < 12u64 {
+                        set_tool(mut s, tools[idx])
+                    }
+                }
+                HoverTarget.Action { idx } => {
+                    match idx {
+                        0u64 => toggle_frame(mut s)
+                        1u64 => perform_undo(mut s)
+                        2u64 => perform_redo(mut s)
+                        3u64 => trigger_copy(mut s)
+                        4u64 => trigger_save(mut s)
+                        _ => {}
+                    }
+                }
+                HoverTarget.Swatch { idx } => {
+                    let swatches = palette_swatches()
+                    if idx < 7u64 {
+                        let c = swatches[idx]
+                        s.color = c
+                        s.status_msg = "Color ${enquadre.raster.rgba_to_hex(c)}"
+                        s.frame_dirty = true
+                    }
+                }
+                HoverTarget.Width { idx } => {
+                    let widths = width_values()
+                    if idx < 3u64 {
+                        let w = widths[idx]
+                        s.stroke_width = w
+                        s.status_msg = "Grosor: ${w}px"
+                        s.frame_dirty = true
+                    }
+                }
+                HoverTarget.None => {
+                    if rect_contains(layout.img_rect, x, y) {
+                        handle_canvas_down(mut s, layout.img_rect, x, y)
+                    }
+                }
+            }
+        }
+        enquadre.wl_window.WlEvent.MouseUp { x, y, button, .. } => {
+            s.cursor_x = x
+            s.cursor_y = y
+            if button != 1 {
+                return
+            }
+            if s.drag is .Some(d) {
+                let inc = uses_inclusive_edge(d.tool)
+                let pt = window_to_base_px(s, layout.img_rect, x, y, inc)
+                finish_drag(mut s, pt)
+            }
+        }
+        enquadre.wl_window.WlEvent.KeyDown { key, cp, mods } => {
+            handle_key_down(mut s, key, cp, mods)
+        }
+        enquadre.wl_window.WlEvent.Resize { w, h } => {
+            if w > 0 && h > 0 && (w != s.win_w || h != s.win_h) {
+                s.win_w = w
+                s.win_h = h
+                s.frame_dirty = true
+            }
+        }
+        enquadre.wl_window.WlEvent.Close => {
+            s.quit = true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Software framebuffer drawing & live preview rasterization
+// ---------------------------------------------------------------------------
+
+priv fn fill_rect_opaque(mut fb: image.Image, x: i32, y: i32, w: i32, h: i32, c: enquadre.raster.Rgba) {
+    if w <= 0 || h <= 0 || fb.w == 0u32 || fb.h == 0u32 {
+        return
+    }
+    let x0 = std.num.max(0, x)
+    let y0 = std.num.max(0, y)
+    let x1 = std.num.min(fb.w.to_i32(), x + w)
+    let y1 = std.num.min(fb.h.to_i32(), y + h)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let stride = fb.w.to_u64()
+    for py in y0..y1 {
+        let row = py.to_u64() * stride
+        for px in x0..x1 {
+            let idx = (row + px.to_u64()) * 4u64
+            fb.pixels[idx] = c.r
+            fb.pixels[idx + 1u64] = c.g
+            fb.pixels[idx + 2u64] = c.b
+            fb.pixels[idx + 3u64] = 255u8
+        }
+    }
+}
+
+priv fn blend_pixel_opaque_fb(mut pixels: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0u8 {
+        return
+    }
+    if a == 255u8 {
+        pixels[idx] = r
+        pixels[idx + 1u64] = g
+        pixels[idx + 2u64] = b
+        pixels[idx + 3u64] = 255u8
+        return
+    }
+    let sa = a.to_u32()
+    let inv = 255u32 - sa
+    pixels[idx] = ((r.to_u32() * sa + pixels[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 1u64] = ((g.to_u32() * sa + pixels[idx + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 2u64] = ((b.to_u32() * sa + pixels[idx + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 3u64] = 255u8
+}
+
+priv fn intersect_rect(a: enquadre.raster.RectI, b: enquadre.raster.RectI) -> enquadre.raster.RectI {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0 {
+        return enquadre.raster.RectI { x: 0, y: 0, w: 0, h: 0 }
+    }
+    enquadre.raster.RectI { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv fn fill_rect_blend_clipped(
+    mut fb: image.Image,
+    rect: enquadre.raster.RectI,
+    clip: enquadre.raster.RectI,
+    c: enquadre.raster.Rgba,
+) {
+    if c.a == 0u8 || rect.w <= 0 || rect.h <= 0 {
+        return
+    }
+    let fb_bounds = enquadre.raster.RectI { x: 0, y: 0, w: fb.w.to_i32(), h: fb.h.to_i32() }
+    let r = intersect_rect(intersect_rect(rect, clip), fb_bounds)
+    if r.w <= 0 || r.h <= 0 {
+        return
+    }
+    let stride = fb.w.to_u64()
+    let x_end = r.x + r.w
+    let y_end = r.y + r.h
+    for py in r.y..y_end {
+        let row = py.to_u64() * stride
+        for px in r.x..x_end {
+            let idx = (row + px.to_u64()) * 4u64
+            blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, c.a)
+        }
+    }
+}
+
+priv fn draw_rect_stroke_clipped(
+    mut fb: image.Image,
+    rect: enquadre.raster.RectI,
+    clip: enquadre.raster.RectI,
+    c: enquadre.raster.Rgba,
+    thickness: i32,
+) {
+    if rect.w <= 0 || rect.h <= 0 || c.a == 0u8 {
+        return
+    }
+    let t = std.num.max(1, thickness)
+    if t * 2 >= rect.w || t * 2 >= rect.h {
+        fill_rect_blend_clipped(mut fb, rect, clip, c)
+        return
+    }
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: rect.x, y: rect.y, w: rect.w, h: t }, clip, c)
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: rect.x, y: rect.y + rect.h - t, w: rect.w, h: t }, clip, c)
+    let mid_h = rect.h - t * 2
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: rect.x, y: rect.y + t, w: t, h: mid_h }, clip, c)
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: rect.x + rect.w - t, y: rect.y + t, w: t, h: mid_h }, clip, c)
+}
+
+priv fn draw_dashed_rect_clipped(
+    mut fb: image.Image,
+    rect: enquadre.raster.RectI,
+    clip: enquadre.raster.RectI,
+    c: enquadre.raster.Rgba,
+) {
+    if rect.w <= 0 || rect.h <= 0 || c.a == 0u8 {
+        return
+    }
+    let fb_bounds = enquadre.raster.RectI { x: 0, y: 0, w: fb.w.to_i32(), h: fb.h.to_i32() }
+    let eff = intersect_rect(clip, fb_bounds)
+    if eff.w <= 0 || eff.h <= 0 {
+        return
+    }
+    let stride = fb.w.to_u64()
+    let ex0 = eff.x
+    let ey0 = eff.y
+    let ex1 = eff.x + eff.w
+    let ey1 = eff.y + eff.h
+    let rx0 = rect.x
+    let ry0 = rect.y
+    let rx1 = rect.x + rect.w - 1
+    let ry1 = rect.y + rect.h - 1
+
+    // Top and bottom dashed edges
+    let hx0 = std.num.max(rx0, ex0)
+    let hx1 = std.num.min(rx1 + 1, ex1)
+    for x in hx0..hx1 {
+        if ((x - rx0) % 10) < 6 {
+            if ry0 >= ey0 && ry0 < ey1 {
+                let idx = (ry0.to_u64() * stride + x.to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, c.a)
+            }
+            if ry1 != ry0 && ry1 >= ey0 && ry1 < ey1 {
+                let idx = (ry1.to_u64() * stride + x.to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, c.a)
+            }
+        }
+    }
+    // Left and right dashed edges
+    let vy0 = std.num.max(ry0 + 1, ey0)
+    let vy1 = std.num.min(ry1, ey1)
+    for y in vy0..vy1 {
+        if ((y - ry0) % 10) < 6 {
+            if rx0 >= ex0 && rx0 < ex1 {
+                let idx = (y.to_u64() * stride + rx0.to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, c.a)
+            }
+            if rx1 != rx0 && rx1 >= ex0 && rx1 < ex1 {
+                let idx = (y.to_u64() * stride + rx1.to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, c.a)
+            }
+        }
+    }
+}
+
+priv fn dist_to_segment_f64(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let len_sq = vx * vx + vy * vy
+    let wx = px - ax
+    let wy = py - ay
+    let t = if len_sq > 0.0 {
+        std.f64.clamp((wx * vx + wy * vy) / len_sq, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let dx = px - (ax + t * vx)
+    let dy = py - (ay + t * vy)
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn sdf_triangle_f64(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let d0 = dist_to_segment_f64(px, py, x0, y0, x1, y1)
+    let d1 = dist_to_segment_f64(px, py, x1, y1, x2, y2)
+    let d2 = dist_to_segment_f64(px, py, x2, y2, x0, y0)
+    let d = std.f64.min(d0, std.f64.min(d1, d2))
+    let c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
+    let c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+    let c2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
+    let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+    if inside { -d } else { d }
+}
+
+priv fn scale_alpha_f64(a: u8, cov: f64) -> u8 {
+    let v = (a.to_f64() * cov + 0.5).to_u32()
+    std.num.min(255u32, v).to_u8()
+}
+
+priv fn draw_polyline_clipped(
+    mut fb: image.Image,
+    pts: [enquadre.raster.PtI],
+    clip: enquadre.raster.RectI,
+    c: enquadre.raster.Rgba,
+    thickness: f64,
+) {
+    let n = pts.len()
+    if n == 0u64 || c.a == 0u8 || fb.w == 0u32 || fb.h == 0u32 {
+        return
+    }
+    let fb_bounds = enquadre.raster.RectI { x: 0, y: 0, w: fb.w.to_i32(), h: fb.h.to_i32() }
+    let eff = intersect_rect(clip, fb_bounds)
+    if eff.w <= 0 || eff.h <= 0 {
+        return
+    }
+    let half_w = std.f64.max(0.5, thickness * 0.5)
+    let pad = half_w.ceil().to_i32() + 2
+    let min_x = pts[0u64].x
+    let max_x = pts[0u64].x
+    let min_y = pts[0u64].y
+    let max_y = pts[0u64].y
+    for i in 1u64..n {
+        let p = pts[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let raw_bounds = enquadre.raster.RectI {
+        x: min_x - pad,
+        y: min_y - pad,
+        w: (max_x - min_x) + pad * 2 + 1,
+        h: (max_y - min_y) + pad * 2 + 1,
+    }
+    let bounds = intersect_rect(raw_bounds, eff)
+    if bounds.w <= 0 || bounds.h <= 0 {
+        return
+    }
+
+    let mask_w = bounds.w.to_u64()
+    let mask_h = bounds.h.to_u64()
+    let mask = Vec.zeroed_u8(mask_w * mask_h)
+    let bx_end = bounds.x + bounds.w
+    let by_end = bounds.y + bounds.h
+
+    if n == 1u64 {
+        let ax = pts[0u64].x.to_f64()
+        let ay = pts[0u64].y.to_f64()
+        for y in bounds.y..by_end {
+            let dy = y.to_f64() - ay
+            let row_off = (y - bounds.y).to_u64() * mask_w
+            for x in bounds.x..bx_end {
+                let dx = x.to_f64() - ax
+                let dist = (dx * dx + dy * dy).sqrt()
+                let cov = std.f64.clamp(half_w + 0.5 - dist, 0.0, 1.0)
+                if cov > 0.0 {
+                    mask[row_off + (x - bounds.x).to_u64()] = std.num.min(255u32, (cov * 255.0 + 0.5).to_u32()).to_u8()
+                }
+            }
+        }
+    } else {
+        let stride_seg: u64 = if n > 240u64 { (n / 240u64) + 1u64 } else { 1u64 }
+        let prev = pts[0u64]
+        let idx: u64 = stride_seg
+        while true {
+            let cur = if idx < n { pts[idx] } else { pts[n - 1u64] }
+            let sx0 = std.num.max(bounds.x, std.num.min(prev.x, cur.x) - pad)
+            let sy0 = std.num.max(bounds.y, std.num.min(prev.y, cur.y) - pad)
+            let sx1 = std.num.min(bx_end, std.num.max(prev.x, cur.x) + pad + 1)
+            let sy1 = std.num.min(by_end, std.num.max(prev.y, cur.y) + pad + 1)
+            let ax = prev.x.to_f64()
+            let ay = prev.y.to_f64()
+            let bx = cur.x.to_f64()
+            let by = cur.y.to_f64()
+            for y in sy0..sy1 {
+                let py = y.to_f64()
+                let row_off = (y - bounds.y).to_u64() * mask_w
+                for x in sx0..sx1 {
+                    let dist = dist_to_segment_f64(x.to_f64(), py, ax, ay, bx, by)
+                    let cov = std.f64.clamp(half_w + 0.5 - dist, 0.0, 1.0)
+                    if cov > 0.0 {
+                        let cu = std.num.min(255u32, (cov * 255.0 + 0.5).to_u32()).to_u8()
+                        let mi = row_off + (x - bounds.x).to_u64()
+                        if cu > mask[mi] {
+                            mask[mi] = cu
+                        }
+                    }
+                }
+            }
+            if idx >= n - 1u64 {
+                break
+            }
+            prev = cur
+            idx += stride_seg
+        }
+    }
+
+    let fb_stride = fb.w.to_u64()
+    for my in 0..bounds.h {
+        let m_row = my.to_u64() * mask_w
+        let fb_row = (bounds.y + my).to_u64() * fb_stride
+        for mx in 0..bounds.w {
+            let m = mask[m_row + mx.to_u64()]
+            if m > 0u8 {
+                let a = ((c.a.to_u32() * m.to_u32() + 127u32) / 255u32).to_u8()
+                let idx = (fb_row + (bounds.x + mx).to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, a)
+            }
+        }
+    }
+}
+
+priv fn draw_arrow_clipped(
+    mut fb: image.Image,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    clip: enquadre.raster.RectI,
+    c: enquadre.raster.Rgba,
+    thickness: f64,
+) {
+    if c.a == 0u8 || fb.w == 0u32 || fb.h == 0u32 {
+        return
+    }
+    let ax = x0.to_f64()
+    let ay = y0.to_f64()
+    let tx = x1.to_f64()
+    let ty = y1.to_f64()
+    let dx = tx - ax
+    let dy = ty - ay
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 1.0 {
+        return
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let t = std.f64.max(1.5, thickness)
+    let half_w = t * 0.5
+    let desired_head = std.f64.max(10.0, t * 3.5)
+    let head_len = std.f64.min(desired_head, std.f64.max(6.0, len * 0.7))
+    let head_hw = head_len * 0.55
+    let base_x = tx - ux * head_len
+    let base_y = ty - uy * head_len
+    let lx = base_x + px * head_hw
+    let ly = base_y + py * head_hw
+    let rx = base_x - px * head_hw
+    let ry = base_y - py * head_hw
+    let shaft_len = std.f64.max(0.0, len - head_len * 0.85)
+    let sx = ax + ux * shaft_len
+    let sy = ay + uy * shaft_len
+
+    let pad = half_w.ceil() + 2.0
+    let min_x = (std.f64.min(std.f64.min(ax, tx), std.f64.min(lx, rx)) - pad).floor().to_i32()
+    let max_x = (std.f64.max(std.f64.max(ax, tx), std.f64.max(lx, rx)) + pad).ceil().to_i32()
+    let min_y = (std.f64.min(std.f64.min(ay, ty), std.f64.min(ly, ry)) - pad).floor().to_i32()
+    let max_y = (std.f64.max(std.f64.max(ay, ty), std.f64.max(ly, ry)) + pad).ceil().to_i32()
+    let fb_bounds = enquadre.raster.RectI { x: 0, y: 0, w: fb.w.to_i32(), h: fb.h.to_i32() }
+    let raw = enquadre.raster.RectI { x: min_x, y: min_y, w: max_x - min_x + 1, h: max_y - min_y + 1 }
+    let bounds = intersect_rect(intersect_rect(raw, clip), fb_bounds)
+    if bounds.w <= 0 || bounds.h <= 0 {
+        return
+    }
+
+    let fb_stride = fb.w.to_u64()
+    let x_end = bounds.x + bounds.w
+    let y_end = bounds.y + bounds.h
+    for y in bounds.y..y_end {
+        let fy = y.to_f64()
+        let fb_row = y.to_u64() * fb_stride
+        for x in bounds.x..x_end {
+            let fx = x.to_f64()
+            let d_shaft = dist_to_segment_f64(fx, fy, ax, ay, sx, sy) - half_w
+            let d_head = sdf_triangle_f64(fx, fy, tx, ty, lx, ly, rx, ry)
+            let sdf = std.f64.min(d_shaft, d_head)
+            let cov = std.f64.clamp(0.5 - sdf, 0.0, 1.0)
+            if cov > 0.0 {
+                let a = scale_alpha_f64(c.a, cov)
+                let idx = (fb_row + x.to_u64()) * 4u64
+                blend_pixel_opaque_fb(mut fb.pixels, idx, c.r, c.g, c.b, a)
+            }
+        }
+    }
+}
+
+priv fn draw_dim_outside_clipped(
+    mut fb: image.Image,
+    focus: enquadre.raster.RectI,
+    clip: enquadre.raster.RectI,
+    dim: enquadre.raster.Rgba,
+) {
+    let f = intersect_rect(focus, clip)
+    if f.w <= 0 || f.h <= 0 {
+        fill_rect_blend_clipped(mut fb, clip, clip, dim)
+        return
+    }
+    let cx = clip.x
+    let cy = clip.y
+    let cw = clip.w
+    let ch = clip.h
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: cx, y: cy, w: cw, h: f.y - cy }, clip, dim)
+    let bot_y = f.y + f.h
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: cx, y: bot_y, w: cw, h: (cy + ch) - bot_y }, clip, dim)
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: cx, y: f.y, w: f.x - cx, h: f.h }, clip, dim)
+    let right_x = f.x + f.w
+    fill_rect_blend_clipped(mut fb, enquadre.raster.RectI { x: right_x, y: f.y, w: (cx + cw) - right_x, h: f.h }, clip, dim)
+}
+
+priv fn blit_image_fitted(mut fb: image.Image, src: image.Image, dst: enquadre.raster.RectI) {
+    if src.w == 0u32 || src.h == 0u32 || dst.w <= 0 || dst.h <= 0 || fb.w == 0u32 || fb.h == 0u32 {
+        return
+    }
+    let fb_bounds = enquadre.raster.RectI { x: 0, y: 0, w: fb.w.to_i32(), h: fb.h.to_i32() }
+    let vis = intersect_rect(dst, fb_bounds)
+    if vis.w <= 0 || vis.h <= 0 {
+        return
+    }
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let fb_stride = fb.w.to_u64()
+    let bg_r: u32 = 0x11u32
+    let bg_g: u32 = 0x13u32
+    let bg_b: u32 = 0x17u32
+
+    // Fast 1:1 path
+    if src.w.to_i32() == dst.w && src.h.to_i32() == dst.h {
+        let dx0 = vis.x - dst.x
+        let dy0 = vis.y - dst.y
+        for vy in 0..vis.h {
+            let sy = (dy0 + vy).to_u64()
+            let s_row = sy * sw
+            let d_row = (vis.y + vy).to_u64() * fb_stride
+            for vx in 0..vis.w {
+                let si = (s_row + (dx0 + vx).to_u64()) * 4u64
+                let di = (d_row + (vis.x + vx).to_u64()) * 4u64
+                let a = src.pixels[si + 3u64]
+                if a == 255u8 {
+                    fb.pixels[di] = src.pixels[si]
+                    fb.pixels[di + 1u64] = src.pixels[si + 1u64]
+                    fb.pixels[di + 2u64] = src.pixels[si + 2u64]
+                    fb.pixels[di + 3u64] = 255u8
+                } else {
+                    let sa = a.to_u32()
+                    let inv = 255u32 - sa
+                    fb.pixels[di] = ((src.pixels[si].to_u32() * sa + bg_r * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 1u64] = ((src.pixels[si + 1u64].to_u32() * sa + bg_g * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 2u64] = ((src.pixels[si + 2u64].to_u32() * sa + bg_b * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 3u64] = 255u8
+                }
+            }
+        }
+        return
+    }
+
+    // Downscaling: fixed-point bilinear for clean, legible text and UI edges.
+    if dst.w < src.w.to_i32() || dst.h < src.h.to_i32() {
+        let vw = vis.w.to_u64()
+        let x0_off = Vec.with_capacity<u64>(vw)
+        let x1_off = Vec.with_capacity<u64>(vw)
+        let x_wx = Vec.with_capacity<u32>(vw)
+        let sx_scale = src.w.to_f64() / dst.w.to_f64()
+        let sy_scale = src.h.to_f64() / dst.h.to_f64()
+        let max_sx = src.w.to_i32() - 1
+        let max_sy = src.h.to_i32() - 1
+        let dx0 = vis.x - dst.x
+        let dy0 = vis.y - dst.y
+
+        for vx in 0..vis.w {
+            let src_xf = ((dx0 + vx).to_f64() + 0.5) * sx_scale - 0.5
+            let fx = std.f64.clamp(src_xf, 0.0, max_sx.to_f64())
+            let ix0 = fx.floor().to_i32()
+            let ix1 = std.num.min(max_sx, ix0 + 1)
+            let wx = ((fx - ix0.to_f64()) * 256.0 + 0.5).to_u32()
+            x0_off.push(ix0.to_u64() * 4u64)
+            x1_off.push(ix1.to_u64() * 4u64)
+            x_wx.push(std.num.min(256u32, wx))
+        }
+
+        for vy in 0..vis.h {
+            let src_yf = ((dy0 + vy).to_f64() + 0.5) * sy_scale - 0.5
+            let fy = std.f64.clamp(src_yf, 0.0, max_sy.to_f64())
+            let iy0 = fy.floor().to_i32()
+            let iy1 = std.num.min(max_sy, iy0 + 1)
+            let wy = std.num.min(256u32, ((fy - iy0.to_f64()) * 256.0 + 0.5).to_u32())
+            let inv_wy = 256u32 - wy
+            let r0 = iy0.to_u64() * sw * 4u64
+            let r1 = iy1.to_u64() * sw * 4u64
+            let d_row = (vis.y + vy).to_u64() * fb_stride
+
+            for vx in 0..vis.w {
+                let vxu = vx.to_u64()
+                let ox0 = x0_off[vxu]
+                let ox1 = x1_off[vxu]
+                let wx = x_wx[vxu]
+                let inv_wx = 256u32 - wx
+                let w00 = inv_wx * inv_wy
+                let w10 = wx * inv_wy
+                let w01 = inv_wx * wy
+                let w11 = wx * wy
+
+                let i00 = r0 + ox0
+                let i10 = r0 + ox1
+                let i01 = r1 + ox0
+                let i11 = r1 + ox1
+
+                let r = (src.pixels[i00].to_u32() * w00 + src.pixels[i10].to_u32() * w10 + src.pixels[i01].to_u32() * w01 + src.pixels[i11].to_u32() * w11 + 32768u32) >> 16u32
+                let g = (src.pixels[i00 + 1u64].to_u32() * w00 + src.pixels[i10 + 1u64].to_u32() * w10 + src.pixels[i01 + 1u64].to_u32() * w01 + src.pixels[i11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32
+                let b = (src.pixels[i00 + 2u64].to_u32() * w00 + src.pixels[i10 + 2u64].to_u32() * w10 + src.pixels[i01 + 2u64].to_u32() * w01 + src.pixels[i11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32
+                let a = (src.pixels[i00 + 3u64].to_u32() * w00 + src.pixels[i10 + 3u64].to_u32() * w10 + src.pixels[i01 + 3u64].to_u32() * w01 + src.pixels[i11 + 3u64].to_u32() * w11 + 32768u32) >> 16u32
+
+                let di = (d_row + (vis.x + vx).to_u64()) * 4u64
+                if a >= 255u32 {
+                    fb.pixels[di] = r.to_u8()
+                    fb.pixels[di + 1u64] = g.to_u8()
+                    fb.pixels[di + 2u64] = b.to_u8()
+                    fb.pixels[di + 3u64] = 255u8
+                } else {
+                    let inv = 255u32 - a
+                    fb.pixels[di] = ((r * a + bg_r * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 1u64] = ((g * a + bg_g * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 2u64] = ((b * a + bg_b * inv + 127u32) / 255u32).to_u8()
+                    fb.pixels[di + 3u64] = 255u8
+                }
+            }
+        }
+        return
+    }
+
+    // Upscaling: crisp nearest-neighbor blit.
+    let vw = vis.w.to_u64()
+    let x_off = Vec.with_capacity<u64>(vw)
+    let dw_u64 = dst.w.to_u64()
+    let dh_u64 = dst.h.to_u64()
+    let dx0 = vis.x - dst.x
+    let dy0 = vis.y - dst.y
+    for vx in 0..vis.w {
+        let sx = std.num.min(sw - 1u64, ((dx0 + vx).to_u64() * sw) / dw_u64)
+        x_off.push(sx * 4u64)
+    }
+    for vy in 0..vis.h {
+        let sy = std.num.min(sh - 1u64, ((dy0 + vy).to_u64() * sh) / dh_u64)
+        let s_row = sy * sw * 4u64
+        let d_row = (vis.y + vy).to_u64() * fb_stride
+        for vx in 0..vis.w {
+            let si = s_row + x_off[vx.to_u64()]
+            let di = (d_row + (vis.x + vx).to_u64()) * 4u64
+            let a = src.pixels[si + 3u64]
+            if a == 255u8 {
+                fb.pixels[di] = src.pixels[si]
+                fb.pixels[di + 1u64] = src.pixels[si + 1u64]
+                fb.pixels[di + 2u64] = src.pixels[si + 2u64]
+                fb.pixels[di + 3u64] = 255u8
+            } else {
+                let sa = a.to_u32()
+                let inv = 255u32 - sa
+                fb.pixels[di] = ((src.pixels[si].to_u32() * sa + bg_r * inv + 127u32) / 255u32).to_u8()
+                fb.pixels[di + 1u64] = ((src.pixels[si + 1u64].to_u32() * sa + bg_g * inv + 127u32) / 255u32).to_u8()
+                fb.pixels[di + 2u64] = ((src.pixels[si + 2u64].to_u32() * sa + bg_b * inv + 127u32) / 255u32).to_u8()
+                fb.pixels[di + 3u64] = 255u8
+            }
+        }
+    }
+}
+
+priv fn paint_live_preview(s: EditorState, img_rect: enquadre.raster.RectI, mut fb: image.Image) {
+    let .Some(drag) = s.drag else { return }
+    let pad = if s.framed { FRAME_PAD_PX.to_f64() } else { 0.0 }
+    let rw = s.base.w.to_f64() + pad * 2.0
+    let scale = if rw > 0.0 { img_rect.w.to_f64() / rw } else { 1.0 }
+
+    let p0 = base_px_to_window(s, img_rect, drag.start.x, drag.start.y)
+    let p1 = base_px_to_window(s, img_rect, drag.current.x, drag.current.y)
+    let r = enquadre.raster.RectI.from_points(p0.x, p0.y, p1.x, p1.y)
+
+    match drag.tool {
+        .Pen => {
+            let n = drag.points.len()
+            let wpts = Vec.with_capacity<enquadre.raster.PtI>(n)
+            for i in 0u64..n {
+                wpts.push(base_px_to_window(s, img_rect, drag.points[i].x, drag.points[i].y))
+            }
+            let sw = std.f64.max(1.5, s.stroke_width.to_f64() * scale)
+            draw_polyline_clipped(mut fb, wpts.view_of(), img_rect, s.color, sw)
+        }
+        .Highlight => {
+            let n = drag.points.len()
+            let wpts = Vec.with_capacity<enquadre.raster.PtI>(n)
+            for i in 0u64..n {
+                wpts.push(base_px_to_window(s, img_rect, drag.points[i].x, drag.points[i].y))
+            }
+            let hl_c = enquadre.raster.Rgba.rgba(s.color.r, s.color.g, s.color.b, 96u8)
+            let sw = std.f64.max(3.0, (s.stroke_width * 3).to_f64() * scale)
+            draw_polyline_clipped(mut fb, wpts.view_of(), img_rect, hl_c, sw)
+        }
+        .Arrow => {
+            let sw = std.f64.max(1.5, s.stroke_width.to_f64() * scale)
+            draw_arrow_clipped(mut fb, p0.x, p0.y, p1.x, p1.y, img_rect, s.color, sw)
+        }
+        .Rect => {
+            let sw = std.num.max(1, (s.stroke_width.to_f64() * scale).round().to_i32())
+            draw_rect_stroke_clipped(mut fb, r, img_rect, s.color, sw)
+        }
+        .RedactPixels => {
+            fill_rect_blend_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0x1F, 0x24, 0x2D, 140u8))
+            draw_dashed_rect_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0xE6, 0xE9, 0xEF, 235u8))
+        }
+        .RedactBlack => {
+            fill_rect_blend_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0, 0, 0, 235u8))
+            draw_rect_stroke_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0x9A, 0xA3, 0xB2, 210u8), 1)
+        }
+        .Spotlight => {
+            draw_dim_outside_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0, 0, 0, 158u8))
+            draw_rect_stroke_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0xF4, 0xF5, 0xF7, 235u8), 1)
+        }
+        .Crop => {
+            draw_dim_outside_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0, 0, 0, 148u8))
+            draw_rect_stroke_clipped(mut fb, r, img_rect, enquadre.raster.Rgba.rgba(0xF4, 0xF5, 0xF7, 245u8), 2)
+        }
+        .Select | .Step | .Text | .Eyedropper => {}
+    }
+}
+
+priv fn draw_centered_label(
+    mut fb: image.Image,
+    r: enquadre.raster.RectI,
+    text: str,
+    text_w: i32,
+    px_size: u32,
+    color: enquadre.raster.Rgba,
+) needs { enquadre.wl_window.WlHost } {
+    let tx = r.x + std.num.max(2, (r.w - text_w) / 2)
+    let ty = r.y + (r.h - px_size.to_i32()) / 2 - 1
+    enquadre.wl_window.draw_text(mut fb, tx, ty, text, px_size, color)
+}
+
+/// Render the entire editor frame (chrome + fitted image + live preview + FreeType text) into `fb`.
+pub fn render_frame(
+    s: EditorState,
+    layout: EditorLayout,
+    metrics: LabelMetrics,
+    mut fb: image.Image,
+) needs { enquadre.wl_window.WlHost } {
+    let win_w = layout.win_w
+    let win_h = layout.win_h
+    if fb.w.to_i32() != win_w || fb.h.to_i32() != win_h {
+        return
+    }
+
+    let bg_bar = enquadre.raster.Rgba.rgb(0x1A, 0x1D, 0x23)
+    let bg_sub = enquadre.raster.Rgba.rgb(0x15, 0x18, 0x1D)
+    let bg_vp = enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17)
+    let div_bar = enquadre.raster.Rgba.rgb(0x2B, 0x30, 0x3A)
+    let div_sub = enquadre.raster.Rgba.rgb(0x24, 0x29, 0x33)
+
+    let pill_idle_fill = enquadre.raster.Rgba.rgb(0x20, 0x24, 0x2C)
+    let pill_idle_bdr = enquadre.raster.Rgba.rgb(0x2C, 0x32, 0x3E)
+    let pill_hover_fill = enquadre.raster.Rgba.rgb(0x25, 0x2A, 0x34)
+    let pill_hover_bdr = enquadre.raster.Rgba.rgb(0x3B, 0x43, 0x54)
+    let pill_active_fill = enquadre.raster.Rgba.rgb(0x2F, 0x36, 0x44)
+    let pill_active_bdr = enquadre.raster.Rgba.rgb(0x60, 0xA5, 0xFA)
+
+    let text_primary = enquadre.raster.Rgba.rgb(0xE5, 0xE7, 0xEB)
+    let text_bright = enquadre.raster.Rgba.rgb(0xF8, 0xFA, 0xFC)
+    let text_muted = enquadre.raster.Rgba.rgb(0x9C, 0xA3, 0xAF)
+    let text_disabled = enquadre.raster.Rgba.rgb(0x6B, 0x72, 0x80)
+
+    // 1. Top toolbar (y = 0..44)
+    fill_rect_opaque(mut fb, 0, 0, win_w, TOP_BAR_H - 1, bg_bar)
+    fill_rect_opaque(mut fb, 0, TOP_BAR_H - 1, win_w, 1, div_bar)
+
+    let tools = tool_list()
+    let t_labels = tool_labels()
+    for i in 0u64..12u64 {
+        let r = layout.tool_rects[i]
+        let is_active = tools[i] == s.tool
+        let is_hover = s.hover == HoverTarget.Tool { idx: i }
+        let fill = if is_active {
+            pill_active_fill
+        } else if is_hover {
+            pill_hover_fill
+        } else {
+            pill_idle_fill
+        }
+        let bdr = if is_active {
+            pill_active_bdr
+        } else if is_hover {
+            pill_hover_bdr
+        } else {
+            pill_idle_bdr
+        }
+        let fg = if is_active || is_hover { text_bright } else { text_primary }
+        enquadre.wl_window.draw_rounded_rect(mut fb, r.x, r.y, r.w, r.h, 6, fill, bdr)
+        draw_centered_label(mut fb, r, t_labels[i], metrics.tool_w[i], layout.tool_font_px, fg)
+    }
+
+    let a_labels = action_labels()
+    for i in 0u64..5u64 {
+        let r = layout.action_rects[i]
+        let is_hover = s.hover == HoverTarget.Action { idx: i }
+        if i == 3u64 {
+            // Copiar: subtle high-contrast light pill #E5E7EB with #111317 text
+            let fill = if is_hover {
+                enquadre.raster.Rgba.rgb(0xF3, 0xF4, 0xF6)
+            } else {
+                enquadre.raster.Rgba.rgb(0xE5, 0xE7, 0xEB)
+            }
+            let bdr = enquadre.raster.Rgba.rgb(0xD1, 0xD5, 0xDB)
+            let fg = enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17)
+            enquadre.wl_window.draw_rounded_rect(mut fb, r.x, r.y, r.w, r.h, 6, fill, bdr)
+            draw_centered_label(mut fb, r, a_labels[i], metrics.action_w[i], layout.tool_font_px, fg)
+        } else {
+            let is_active = i == 0u64 && s.framed
+            let is_disabled = (i == 1u64 && s.undo_ops.is_empty()) || (i == 2u64 && s.redo_ops.is_empty())
+            let fill = if is_active {
+                pill_active_fill
+            } else if is_hover && !is_disabled {
+                pill_hover_fill
+            } else {
+                pill_idle_fill
+            }
+            let bdr = if is_active {
+                pill_active_bdr
+            } else if is_hover && !is_disabled {
+                pill_hover_bdr
+            } else {
+                pill_idle_bdr
+            }
+            let fg = if is_disabled {
+                text_disabled
+            } else if is_active || is_hover {
+                text_bright
+            } else {
+                text_primary
+            }
+            enquadre.wl_window.draw_rounded_rect(mut fb, r.x, r.y, r.w, r.h, 6, fill, bdr)
+            draw_centered_label(mut fb, r, a_labels[i], metrics.action_w[i], layout.tool_font_px, fg)
+        }
+    }
+
+    // 2. Secondary strip (y = 44..80)
+    fill_rect_opaque(mut fb, 0, TOP_BAR_H, win_w, SUB_BAR_H - 1, bg_sub)
+    fill_rect_opaque(mut fb, 0, TOP_BAR_H + SUB_BAR_H - 1, win_w, 1, div_sub)
+
+    let swatches = palette_swatches()
+    let transparent = enquadre.raster.Rgba.rgba(0, 0, 0, 0)
+    let white_ring = enquadre.raster.Rgba.rgb(0xF4, 0xF5, 0xF7)
+    let sw_idle_bdr = enquadre.raster.Rgba.rgb(0x3A, 0x40, 0x4C)
+    let sw_hover_bdr = enquadre.raster.Rgba.rgb(0x9C, 0xA3, 0xAF)
+
+    for i in 0u64..7u64 {
+        let r = layout.swatch_rects[i]
+        let c = swatches[i]
+        let is_selected = c.r == s.color.r && c.g == s.color.g && c.b == s.color.b
+        let is_hover = s.hover == HoverTarget.Swatch { idx: i }
+        if is_selected {
+            enquadre.wl_window.draw_rounded_rect(mut fb, r.x - 2, r.y - 2, r.w + 4, r.h + 4, 6, transparent, white_ring)
+            enquadre.wl_window.draw_rounded_rect(mut fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, 3, c, transparent)
+        } else {
+            let bdr = if is_hover { sw_hover_bdr } else { sw_idle_bdr }
+            enquadre.wl_window.draw_rounded_rect(mut fb, r.x, r.y, r.w, r.h, 4, c, bdr)
+        }
+    }
+
+    // Vertical divider between swatches and stroke widths
+    fill_rect_opaque(mut fb, layout.sep_widths_x, TOP_BAR_H + 8, 1, SUB_BAR_H - 16, div_bar)
+
+    let w_labels = width_labels()
+    let w_vals = width_values()
+    for i in 0u64..3u64 {
+        let r = layout.width_rects[i]
+        let is_active = s.stroke_width == w_vals[i]
+        let is_hover = s.hover == HoverTarget.Width { idx: i }
+        let fill = if is_active {
+            pill_active_fill
+        } else if is_hover {
+            pill_hover_fill
+        } else {
+            enquadre.raster.Rgba.rgb(0x1D, 0x21, 0x29)
+        }
+        let bdr = if is_active {
+            pill_active_bdr
+        } else if is_hover {
+            pill_hover_bdr
+        } else {
+            div_bar
+        }
+        let fg = if is_active || is_hover { text_bright } else { text_primary }
+        enquadre.wl_window.draw_rounded_rect(mut fb, r.x, r.y, r.w, r.h, 5, fill, bdr)
+        draw_centered_label(mut fb, r, w_labels[i], metrics.width_w[i], 12u32, fg)
+    }
+
+    if s.tool == .Text {
+        fill_rect_opaque(mut fb, layout.sep_text_x, TOP_BAR_H + 8, 1, SUB_BAR_H - 16, div_bar)
+        let max_pill_w = std.num.max(80, win_w - layout.text_pill_rect.x - 12)
+        let max_txt_w = std.num.max(24, max_pill_w - 16)
+        let txt = "Texto: ${s.text_buf}|"
+        let measured = enquadre.wl_window.measure_text(txt, 12u32).to_i32()
+        if measured > max_txt_w && !s.text_buf.is_empty() {
+            let start = 0u64
+            let blen = s.text_buf.len()
+            while start < blen {
+                let next_start = start + 1u64
+                while next_start < blen && !s.text_buf.is_char_boundary(next_start) {
+                    next_start += 1u64
+                }
+                start = next_start
+                let cand = "Texto: …${s.text_buf[start..blen]}|"
+                let cw = enquadre.wl_window.measure_text(cand, 12u32).to_i32()
+                txt = cand
+                measured = cw
+                if cw <= max_txt_w {
+                    break
+                }
+            }
+        }
+        let pill_w = std.num.clamp(measured + 18, 110, max_pill_w)
+        let pr = enquadre.raster.RectI {
+            x: layout.text_pill_rect.x,
+            y: layout.text_pill_rect.y,
+            w: pill_w,
+            h: layout.text_pill_rect.h,
+        }
+        enquadre.wl_window.draw_rounded_rect(
+            mut fb,
+            pr.x,
+            pr.y,
+            pr.w,
+            pr.h,
+            5,
+            enquadre.raster.Rgba.rgb(0x1E, 0x22, 0x2A),
+            pill_active_bdr,
+        )
+        enquadre.wl_window.draw_text(mut fb, pr.x + 8, pr.y + 6, txt, 12u32, text_bright)
+    }
+
+    // 3. Center viewport (y = 80 .. win_h - 28)
+    let vp_top = TOP_BAR_H + SUB_BAR_H
+    let vp_bot = win_h - STATUS_BAR_H
+    let ir = layout.img_rect
+
+    // Fill only viewport margins around img_rect to avoid writing image pixels twice.
+    fill_rect_opaque(mut fb, 0, vp_top, win_w, std.num.max(0, ir.y - vp_top), bg_vp)
+    let ir_bot = ir.y + ir.h
+    fill_rect_opaque(mut fb, 0, ir_bot, win_w, std.num.max(0, vp_bot - ir_bot), bg_vp)
+    fill_rect_opaque(mut fb, 0, ir.y, std.num.max(0, ir.x), ir.h, bg_vp)
+    let ir_right = ir.x + ir.w
+    fill_rect_opaque(mut fb, ir_right, ir.y, std.num.max(0, win_w - ir_right), ir.h, bg_vp)
+
+    // Subtle 1px border just outside img_rect
+    fill_rect_opaque(mut fb, ir.x - 1, ir.y - 1, ir.w + 2, 1, div_bar)
+    fill_rect_opaque(mut fb, ir.x - 1, ir.y + ir.h, ir.w + 2, 1, div_bar)
+    fill_rect_opaque(mut fb, ir.x - 1, ir.y, 1, ir.h, div_bar)
+    fill_rect_opaque(mut fb, ir.x + ir.w, ir.y, 1, ir.h, div_bar)
+
+    // Blit active image (base directly when rendered is .None!)
+    match s.rendered {
+        .Some(img) => blit_image_fitted(mut fb, img, ir)
+        .None => blit_image_fitted(mut fb, s.base, ir)
+    }
+
+    // Live drag preview directly onto fb inside img_rect
+    if s.drag.is_some() {
+        paint_live_preview(s, ir, mut fb)
+    }
+
+    // 4. Bottom status bar (y = win_h - 28 .. win_h)
+    fill_rect_opaque(mut fb, 0, vp_bot, win_w, 1, div_bar)
+    fill_rect_opaque(mut fb, 0, vp_bot + 1, win_w, STATUS_BAR_H - 1, bg_bar)
+
+    let (disp_w, disp_h) = s.display_dims()
+    let left_status = "${disp_w}x${disp_h} px  ·  ${tool_name(s.tool)}  ·  Deshacer: ${s.undo_count()}"
+    let text_y = vp_bot + 7
+    enquadre.wl_window.draw_text(mut fb, 12, text_y, left_status, 12u32, text_muted)
+
+    if !s.status_msg.is_empty() {
+        let left_w = enquadre.wl_window.measure_text(left_status, 12u32).to_i32()
+        let right_w = enquadre.wl_window.measure_text(s.status_msg, 12u32).to_i32()
+        let rx = win_w - 12 - right_w
+        if rx > 12 + left_w + 16 {
+            enquadre.wl_window.draw_text(mut fb, rx, text_y, s.status_msg, 12u32, text_primary)
+        }
+    }
+}
+
+/// Open the native Wayland `wl_shm` + `xdg-shell` Enquadre editor window and run until closed.
+pub fn run_editor(
+    initial_image: image.Image,
+    on_action: (move EditorAction) -> str,
+) needs { enquadre.wl_window.WlHost } {
+    let (init_w, init_h) = compute_window_size(initial_image.w, initial_image.h)
+    if !enquadre.wl_window.open_xdg("Enquadre", "enquadre", init_w, init_h, 760u32, 460u32) {
+        return
+    }
+    defer enquadre.wl_window.close()
+
+    let state = EditorState.new(enquadre.raster.clone_image(initial_image))
+    let (cfg_w, cfg_h, _) = enquadre.wl_window.window_size()
+    if cfg_w > 0u32 && cfg_h > 0u32 {
+        state.win_w = cfg_w.to_i32()
+        state.win_h = cfg_h.to_i32()
+    }
+
+    let metrics_normal = measure_label_metrics(12u32)
+    let metrics_compact = measure_label_metrics(10u32)
+    let fb = enquadre.raster.new_image(
+        state.win_w.to_u32(),
+        state.win_h.to_u32(),
+        enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17),
+    )
+    let cur_cursor = enquadre.wl_window.CURSOR_DEFAULT
+
+    // Initial draw & present
+    let init_metrics = select_metrics(state.win_w, metrics_normal, metrics_compact)
+    let layout = compute_layout(state, init_metrics)
+    render_frame(state, layout, init_metrics, mut fb)
+    let _ = enquadre.wl_window.present_rgba(fb)
+    state.frame_dirty = false
+
+    while !state.quit {
+        let events = enquadre.wl_window.poll_events(16)
+        let n = events.len()
+        for i in 0u64..n {
+            let cur_metrics = select_metrics(state.win_w, metrics_normal, metrics_compact)
+            let cur_layout = compute_layout(state, cur_metrics)
+            handle_event(mut state, cur_layout, events[i])
+            if state.quit {
+                break
+            }
+        }
+        if state.quit {
+            break
+        }
+
+        // Invoke on_action at top level of run_editor so callers can pass effectful closures (Fs/Process).
+        if !state.pending_actions.is_empty() {
+            let actions = take_actions_for_pop(mut state)
+            while !actions.is_empty() {
+                let act = try { actions.pop()? } catch { NotFound { .. } => break }
+                let feedback = on_action(move act)
+                if !feedback.is_empty() {
+                    state.status_msg = feedback
+                    state.frame_dirty = true
+                }
+            }
+        }
+
+        if state.render_dirty {
+            state.sync_rendered()
+            state.frame_dirty = true
+        }
+
+        let next_metrics = select_metrics(state.win_w, metrics_normal, metrics_compact)
+        let next_layout = compute_layout(state, next_metrics)
+        let want_cursor = desired_cursor(state, next_layout, state.cursor_x, state.cursor_y)
+        if want_cursor != cur_cursor {
+            enquadre.wl_window.set_cursor(want_cursor)
+            cur_cursor = want_cursor
+        }
+
+        if state.frame_dirty {
+            let target_w = next_layout.win_w.to_u32()
+            let target_h = next_layout.win_h.to_u32()
+            if fb.w != target_w || fb.h != target_h {
+                fb = enquadre.raster.new_image(
+                    target_w,
+                    target_h,
+                    enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17),
+                )
+            }
+            render_frame(state, next_layout, next_metrics, mut fb)
+            let _ = enquadre.wl_window.present_rgba(fb)
+            state.frame_dirty = false
+        }
+    }
+}

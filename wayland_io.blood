@@ -1,0 +1,486 @@
+namespace enquadre.wayland_io
+
+/// Native Linux FFI for Wayland `wlr-screencopy-unstable-v1` and Hyprland Unix socket IPC.
+pub extern service NativeIo {
+    fn screencopy_start(name: [u8], overlay_cursor: u32, mut out_dims: [u32]) -> u32 = "enquadre_screencopy_start"
+    fn screencopy_take_rgba(mut dst: [u8]) -> u64 = "enquadre_screencopy_take_rgba"
+    fn hypr_ipc(sock: [u8], req: [u8], mut out: [u8]) -> i64 = "enquadre_hypr_ipc"
+}
+
+/// Hyprland monitor metadata from `hyprctl monitors -j`.
+pub struct MonitorInfo {
+    pub name: str
+    pub id: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale: f64
+    pub focused: bool
+    pub active_workspace_id: i32
+}
+
+/// Monitor-local window bounds from `hyprctl clients -j`.
+@derive(Eq)
+pub struct WindowRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub title: str
+}
+
+/// POSIX single-quote escaping: wraps in `'...'` and replaces `'` with `'\''`.
+pub fn shell_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'${escaped}'"
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn json_field_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn json_field_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_i64()
+}
+
+priv fn json_field_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Parses `hyprctl monitors -j` JSON output. Returns an empty Vec on invalid JSON.
+pub fn parse_monitors_json(json_str: str) -> Vec<MonitorInfo> {
+    let out: Vec<MonitorInfo> = []
+    let parsed = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    if !parsed.is_array() {
+        return out
+    }
+    let count = parsed.len()
+    for i in 0..count {
+        let .Some(item) = parsed.at_view(i) else { continue }
+        if !item.is_object() {
+            continue
+        }
+        let .Some(name) = json_field_str(item, "name") else { continue }
+        let id: u32 = match item.get_view("id") {
+            .Some(v) => (v.as_u64() ?? 0).to_u32()
+            .None => 0
+        }
+        let x: i32 = (json_field_i64(item, "x") ?? 0).to_i32()
+        let y: i32 = (json_field_i64(item, "y") ?? 0).to_i32()
+        let width: i32 = (json_field_i64(item, "width") ?? 0).to_i32()
+        let height: i32 = (json_field_i64(item, "height") ?? 0).to_i32()
+        let scale: f64 = json_field_f64(item, "scale") ?? 1.0
+        let focused: bool = json_field_bool(item, "focused") ?? false
+        let active_workspace_id: i32 = match item.get_view("activeWorkspace") {
+            .Some(ws) => (json_field_i64(ws, "id") ?? 0).to_i32()
+            .None => 0
+        }
+        out.push(MonitorInfo {
+            name: name
+            id: id
+            x: x
+            y: y
+            width: width
+            height: height
+            scale: scale
+            focused: focused
+            active_workspace_id: active_workspace_id
+        })
+    }
+    out
+}
+
+/// Parses `hyprctl clients -j` JSON output into monitor-local window rects for the active workspace.
+pub fn parse_clients_json(json_str: str, active_workspace_id: i32, mon_x: i32, mon_y: i32) -> Vec<WindowRect> {
+    let out: Vec<WindowRect> = []
+    let parsed = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    if !parsed.is_array() {
+        return out
+    }
+    let count = parsed.len()
+    for i in 0..count {
+        let .Some(item) = parsed.at_view(i) else { continue }
+        if !item.is_object() {
+            continue
+        }
+        let mapped = json_field_bool(item, "mapped") ?? false
+        if !mapped {
+            continue
+        }
+        let hidden = json_field_bool(item, "hidden") ?? false
+        if hidden {
+            continue
+        }
+        let .Some(ws) = item.get_view("workspace") else { continue }
+        let .Some(ws_id64) = json_field_i64(ws, "id") else { continue }
+        if ws_id64.to_i32() != active_workspace_id {
+            continue
+        }
+        let .Some(at_val) = item.get_view("at") else { continue }
+        if !at_val.is_array() || at_val.len() < 2 {
+            continue
+        }
+        let .Some(at_x_v) = at_val.at_view(0) else { continue }
+        let .Some(at_y_v) = at_val.at_view(1) else { continue }
+        let .Some(at_x64) = at_x_v.as_i64() else { continue }
+        let .Some(at_y64) = at_y_v.as_i64() else { continue }
+
+        let .Some(size_val) = item.get_view("size") else { continue }
+        if !size_val.is_array() || size_val.len() < 2 {
+            continue
+        }
+        let .Some(sz_w_v) = size_val.at_view(0) else { continue }
+        let .Some(sz_h_v) = size_val.at_view(1) else { continue }
+        let .Some(sz_w64) = sz_w_v.as_i64() else { continue }
+        let .Some(sz_h64) = sz_h_v.as_i64() else { continue }
+        let w = sz_w64.to_i32()
+        let h = sz_h64.to_i32()
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let title = json_field_str(item, "title") ?? ""
+        out.push(WindowRect {
+            x: (at_x64 - mon_x.to_i64()).to_i32()
+            y: (at_y64 - mon_y.to_i64()).to_i32()
+            w: w
+            h: h
+            title: title
+        })
+    }
+    out
+}
+
+/// Queries Hyprland directly over its Unix IPC socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`).
+pub fn query_hypr_ipc(cmd: str) -> Option<str> needs { std.sys.Env, NativeIo } {
+    let .Some(xdg) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    if xdg.is_empty() || sig.is_empty() {
+        return .None
+    }
+    let sock_path = "${xdg}/hypr/${sig}/.socket.sock"
+    let sock_bytes = std.bytes.of_str(sock_path)
+    let req_bytes = std.bytes.of_str(cmd)
+    let out = Vec.filled<u8>(262144u64, 0u8)
+    let n = NativeIo.hypr_ipc(sock_bytes, req_bytes, mut out)
+    if n < 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    try {
+        .Some(std.text.from_utf8(out.slice(0u64, len))?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Queries all Hyprland monitors via `hyprctl monitors -j`.
+pub fn query_monitors() -> Vec<MonitorInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "monitors")
+    std.sys.arg(mut cmd, "-j")
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    parse_monitors_json(out.stdout)
+}
+
+/// Queries all Hyprland monitors via direct Unix socket IPC, falling back to `hyprctl`.
+pub fn query_monitors_fast() -> Vec<MonitorInfo> needs { std.sys.Env, std.sys.Process, NativeIo } {
+    if query_hypr_ipc("j/monitors") is .Some(json) {
+        let mons = parse_monitors_json(json)
+        if !mons.is_empty() {
+            return mons
+        }
+    }
+    query_monitors()
+}
+
+/// Returns the focused Hyprland monitor, falling back to the first monitor if none is focused.
+pub fn query_active_monitor() -> Option<MonitorInfo> needs { std.sys.Process } {
+    let monitors = query_monitors()
+    let first: Option<MonitorInfo> = .None
+    for m in move monitors {
+        if m.focused {
+            return .Some(m)
+        }
+        if first.is_none() {
+            first = .Some(m)
+        }
+    }
+    first
+}
+
+/// Returns the focused Hyprland monitor via direct IPC (with `hyprctl` fallback).
+pub fn query_active_monitor_fast() -> Option<MonitorInfo> needs { std.sys.Env, std.sys.Process, NativeIo } {
+    let monitors = query_monitors_fast()
+    let first: Option<MonitorInfo> = .None
+    for m in move monitors {
+        if m.focused {
+            return .Some(m)
+        }
+        if first.is_none() {
+            first = .Some(m)
+        }
+    }
+    first
+}
+
+/// Queries mapped, visible windows on the monitor's active workspace via `hyprctl clients -j`.
+pub fn query_snap_windows(mon: MonitorInfo) -> Vec<WindowRect> needs { std.sys.Process } {
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "clients")
+    std.sys.arg(mut cmd, "-j")
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    parse_clients_json(out.stdout, mon.active_workspace_id, mon.x, mon.y)
+}
+
+/// Queries mapped, visible windows via direct Hyprland IPC, falling back to `hyprctl`.
+pub fn query_snap_windows_fast(mon: MonitorInfo) -> Vec<WindowRect> needs { std.sys.Env, std.sys.Process, NativeIo } {
+    if query_hypr_ipc("j/clients") is .Some(json) {
+        if json.trim().starts_with("[") {
+            return parse_clients_json(json, mon.active_workspace_id, mon.x, mon.y)
+        }
+    }
+    query_snap_windows(mon)
+}
+
+/// Captures raw PPM image bytes of `monitor_name` directly from `grim -t ppm [-c] -o <monitor_name> -`
+/// (zero zlib encode/decode overhead; decoded directly by `image.decode`).
+pub fn capture_monitor_png(monitor_name: str, include_cursor: bool) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("grim")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "ppm")
+    if include_cursor {
+        std.sys.arg(mut cmd, "-c")
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, monitor_name)
+    std.sys.arg(mut cmd, "-")
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || out.truncated || out.stdout.is_empty() {
+        return .None
+    }
+    match out.status {
+        .Code { code } if code == 0 => .Some(out.stdout)
+        _ => .None
+    }
+}
+
+/// Captures `monitor_name` directly into RGBA8 via native Wayland `wlr-screencopy-unstable-v1`,
+/// falling back to `grim` + `image.decode` only if native screencopy fails.
+pub fn capture_monitor_rgba(monitor_name: str, include_cursor: bool) -> Option<image.Image> needs { NativeIo, std.sys.Process, std.sys.Fs } {
+    let dims: Vec<u32> = [0u32, 0u32]
+    let overlay_cursor: u32 = if include_cursor { 1u32 } else { 0u32 }
+    let ok = NativeIo.screencopy_start(std.bytes.of_str(monitor_name), overlay_cursor, mut dims)
+    if ok != 0u32 && dims[0] > 0u32 && dims[1] > 0u32 {
+        let w = dims[0]
+        let h = dims[1]
+        let expected = w.to_u64() * h.to_u64() * 4u64
+        let pixels = Vec.filled<u8>(expected, 0u8)
+        let written = NativeIo.screencopy_take_rgba(mut pixels)
+        if written == expected {
+            return .Some(image.Image {
+                w: w
+                h: h
+                pixels: move pixels
+            })
+        }
+    }
+    let .Some(ppm_bytes) = capture_monitor_png(monitor_name, include_cursor) else {
+        return .None
+    }
+    let img_res = try image.decode(ppm_bytes, image.Caps {})
+    match move img_res {
+        .Ok(im) => .Some(move im)
+        .Err(_) => .None
+    }
+}
+
+/// Copies PNG bytes to the Wayland clipboard via `wl-copy --type image/png`.
+pub fn copy_png_to_clipboard(png_bytes: [u8]) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("/tmp")
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("enquadre-clip")
+    let pid = std.sys.Process.pid()
+    let tmp_path = "/tmp/enquadre-clip-${pid}-${seed_pid}-${seed_nonce}.png"
+    try {
+        std.sys.Fs.write(tmp_path, slice_to_vec(png_bytes))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "rc=0; wl-copy --type image/png < \"$$1\" >/dev/null 2>&1 || rc=$$?; rm -f \"$$1\"; exit $$rc")
+    std.sys.arg(mut cmd, "_")
+    std.sys.arg(mut cmd, tmp_path)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            false
+        }
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Copies UTF-8 text to the Wayland clipboard via `wl-copy -- <text>`.
+pub fn copy_text_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-copy")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, text)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn format_filename(stem: str, ext: str, index: u64) -> str {
+    let clean_ext = ext.strip_prefix(".") catch {
+        NotFound { .. } => ext.clone()
+    }
+    let base = if index <= 1 {
+        stem.clone()
+    } else {
+        "${stem} (${index})"
+    }
+    if clean_ext.is_empty() {
+        base
+    } else {
+        "${base}.${clean_ext}"
+    }
+}
+
+/// Returns `<folder>/<stem>.<ext>`, or `<folder>/<stem> (2).<ext>`, `(3)`, etc. if already present.
+pub fn build_unique_save_path(folder: str, stem: str, ext: str) -> str needs { std.sys.Fs } {
+    let first = std.path.join(folder, format_filename(stem, ext, 1))
+    let first_exists = std.sys.Fs.exists(first) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !first_exists {
+        return first
+    }
+    loop (n: u64 = 2) {
+        let candidate = std.path.join(folder, format_filename(stem, ext, n))
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            return candidate
+        }
+        continue(n + 1)
+    }
+}
+
+/// Returns the local timestamp filename stem via `date`, falling back to `"Enquadre screenshot"`.
+pub fn current_timestamp_stem() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("date")
+    std.sys.arg(mut cmd, "+Enquadre %Y-%m-%d %H.%M.%S")
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "Enquadre screenshot"
+        std.sys.Nonzero { .. } => return "Enquadre screenshot"
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() {
+        "Enquadre screenshot"
+    } else {
+        trimmed
+    }
+}
+
+/// Ensures `folder` exists, writes `png_bytes` to a unique timestamped PNG path, and returns it.
+pub fn save_png_to_folder(folder: str, png_bytes: [u8]) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let stem = current_timestamp_stem()
+    let path = build_unique_save_path(folder, stem, "png")
+    try {
+        std.sys.Fs.write(path, slice_to_vec(png_bytes))?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(path)
+}
+
+/// Sends a desktop notification using `notify-send -a Enquadre <title> <body>`.
+pub fn send_notification(title: str, body: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, "Enquadre")
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, body)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Runs a post-save shell template replacing `{file}` with `shell_quote(file_path)`.
+/// Returns `.Some(url)` if trimmed stdout starts with `http://` or `https://`.
+pub fn run_after_command(template: str, file_path: str) -> Option<str> needs { std.sys.Process } {
+    if template.trim().is_empty() {
+        return .None
+    }
+    let script = template.replace("{file}", shell_quote(file_path))
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}

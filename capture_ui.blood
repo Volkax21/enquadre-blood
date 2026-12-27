@@ -1,0 +1,1314 @@
+namespace enquadre.capture_ui
+
+/// Result action chosen by the user in the interactive capture overlay.
+@derive(Copy, Eq)
+pub enum CaptureOutcome {
+    Cancelled
+    Copy { rect: enquadre.raster.RectI }
+    Save { rect: enquadre.raster.RectI }
+    CopyAndSave { rect: enquadre.raster.RectI }
+    Edit { rect: enquadre.raster.RectI }
+    PickHex { color: enquadre.raster.Rgba }
+}
+
+/// Complete return value of `run_capture`, including updated user toggles and last selected rect.
+@derive(Copy, Eq)
+pub struct CaptureResult {
+    pub outcome: CaptureOutcome
+    pub updated_snap: bool
+    pub updated_magnifier: bool
+    pub last_rect: Option<enquadre.raster.RectI>
+}
+
+/// Computed layout geometry of the floating action bar in window coordinates.
+@derive(Copy, Eq)
+pub struct BarLayout {
+    pub rect: enquadre.raster.RectI
+    pub dims_x: i32
+    pub div_x: i32
+    pub btn_x: [i32; 4]
+    pub btn_w: [i32; 4]
+}
+
+/// Pure, testable state for the interactive fullscreen capture overlay.
+pub struct CaptureState {
+    pub win_w: i32
+    pub win_h: i32
+    pub img_w: i32
+    pub img_h: i32
+    pub snap: bool
+    pub magnifier: bool
+    pub quick_copy: bool
+    pub quick_save: bool
+    pub saved_region: Option<enquadre.raster.RectI>
+    pub snap_rects: Vec<enquadre.raster.RectI>
+    pub cursor_inside: bool = false
+    pub cursor_lx: i32 = 0
+    pub cursor_ly: i32 = 0
+    pub cursor_px: i32 = 0
+    pub cursor_py: i32 = 0
+    pub hovered_color: enquadre.raster.Rgba = enquadre.raster.Rgba { r: 0, g: 0, b: 0, a: 255 }
+    pub hovered_hex: str = "#000000"
+    pub hovered_snap: Option<enquadre.raster.RectI> = .None
+    pub dragging: bool = false
+    pub drag_start_lx: i32 = 0
+    pub drag_start_ly: i32 = 0
+    pub drag_moved: bool = false
+    pub selection: Option<enquadre.raster.RectI> = .None
+    pub selection_locked: bool = false
+    pub outcome: Option<CaptureOutcome> = .None
+    pub btn_text_w: [i32; 4] = [42, 52, 38, 56]
+    pub dims_text_w: i32 = 56
+    pub bar_layout: BarLayout = BarLayout {
+        rect: enquadre.raster.RectI { x: 0, y: 0, w: 0, h: 0 },
+        dims_x: 0,
+        div_x: 0,
+        btn_x: [0, 0, 0, 0],
+        btn_w: [0, 0, 0, 0],
+    }
+    pub hovering_bar: bool = false
+    pub hovered_btn: i32 = -1
+    pub bar_mouse_down: bool = false
+    pub bar_pressed_btn: i32 = -1
+    pub mag_last_px: i32 = -1
+    pub mag_last_py: i32 = -1
+    pub bar_last_w: i32 = -1
+    pub bar_last_h: i32 = -1
+    pub bar_last_hover: i32 = -2
+    pub dirty: bool = true
+}
+
+priv const DRAG_THRESHOLD_SQ: i64 = 16i64
+
+priv const MAG_GRID_RADIUS: i32 = 7
+priv const MAG_CELL_PX: i32 = 10
+priv const MAG_IMG_PX: i32 = 150
+priv const MAG_CARD_W: i32 = 168
+priv const MAG_CARD_H: i32 = 198
+priv const MAG_PAD_X: i32 = 9
+priv const MAG_PAD_Y: i32 = 9
+priv const MAG_SWATCH_Y: i32 = 168
+priv const MAG_SWATCH_SIZE: i32 = 16
+priv const MAG_TEXT_X: i32 = 33
+priv const MAG_HEX_Y: i32 = 164
+priv const MAG_COORD_Y: i32 = 179
+
+priv const BAR_H: i32 = 38
+priv const BAR_RADIUS: i32 = 8
+priv const BAR_PAD_X: i32 = 10
+priv const BAR_DIV_GAP: i32 = 8
+priv const BAR_DIV_W: i32 = 1
+priv const BAR_DIV_H: i32 = 18
+priv const BAR_BTN_Y: i32 = 5
+priv const BAR_BTN_H: i32 = 28
+priv const BAR_BTN_PAD_X: i32 = 10
+priv const BAR_BTN_GAP: i32 = 6
+priv const BAR_BTN_RADIUS: i32 = 6
+
+priv const BAR_LABELS: [str; 4] = ["Copiar", "Guardar", "Editar", "Cancelar"]
+
+priv const MOUSE_BTN_LEFT: i32 = 1
+priv const MOUSE_BTN_RIGHT: i32 = 2
+
+/// Compute logical overlay dimensions from monitor geometry and scale (fallback screenshot dims).
+priv fn compute_logical_size(mon: enquadre.wayland_io.MonitorInfo, screenshot: image.Image) -> (u32, u32) {
+    let scale = if mon.scale > 0.0 { mon.scale } else { 1.0 }
+    if mon.width > 0 && mon.height > 0 {
+        let lw = (mon.width.to_f64() / scale + 0.5).floor().to_i32()
+        let lh = (mon.height.to_f64() / scale + 0.5).floor().to_i32()
+        return (std.num.max(1, lw).to_u32(), std.num.max(1, lh).to_u32())
+    }
+    let fw = if screenshot.w > 0u32 { screenshot.w } else { 1u32 }
+    let fh = if screenshot.h > 0u32 { screenshot.h } else { 1u32 }
+    (fw, fh)
+}
+
+/// Map a window pointer coordinate into a clamped screenshot pixel index `[0, img_dim - 1]`.
+priv fn logical_to_pixel_point(lx: i32, ly: i32, win_w: i32, win_h: i32, img_w: i32, img_h: i32) -> (i32, i32) {
+    if img_w <= 0 || img_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return (0, 0)
+    }
+    let sx = img_w.to_f64() / win_w.to_f64()
+    let sy = img_h.to_f64() / win_h.to_f64()
+    let px = (lx.to_f64() * sx).floor().to_i32()
+    let py = (ly.to_f64() * sy).floor().to_i32()
+    (
+        std.num.clamp(px, 0, img_w - 1),
+        std.num.clamp(py, 0, img_h - 1),
+    )
+}
+
+/// Map a window boundary coordinate into a screenshot edge coordinate `[0, img_dim]`.
+priv fn logical_to_pixel_edge(lx: i32, ly: i32, win_w: i32, win_h: i32, img_w: i32, img_h: i32) -> (i32, i32) {
+    if img_w <= 0 || img_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return (0, 0)
+    }
+    let sx = img_w.to_f64() / win_w.to_f64()
+    let sy = img_h.to_f64() / win_h.to_f64()
+    let px = (lx.to_f64() * sx + 0.5).floor().to_i32()
+    let py = (ly.to_f64() * sy + 0.5).floor().to_i32()
+    (
+        std.num.clamp(px, 0, img_w),
+        std.num.clamp(py, 0, img_h),
+    )
+}
+
+/// Map a screenshot pixel rectangle into window coordinates.
+priv fn pixel_rect_to_window(r: enquadre.raster.RectI, win_w: i32, win_h: i32, img_w: i32, img_h: i32) -> enquadre.raster.RectI {
+    if r.is_empty() || img_w <= 0 || img_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return enquadre.raster.RectI { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let inv_x = win_w.to_f64() / img_w.to_f64()
+    let inv_y = win_h.to_f64() / img_h.to_f64()
+    let x0 = std.num.clamp((r.x.to_f64() * inv_x + 0.5).floor().to_i32(), 0, win_w - 1)
+    let y0 = std.num.clamp((r.y.to_f64() * inv_y + 0.5).floor().to_i32(), 0, win_h - 1)
+    let x1 = std.num.clamp(((r.x + r.w).to_f64() * inv_x + 0.5).floor().to_i32(), 0, win_w)
+    let y1 = std.num.clamp(((r.y + r.h).to_f64() * inv_y + 0.5).floor().to_i32(), 0, win_h)
+    let w = std.num.clamp(std.num.max(1, x1 - x0), 1, win_w - x0)
+    let h = std.num.clamp(std.num.max(1, y1 - y0), 1, win_h - y0)
+    enquadre.raster.RectI { x: x0, y: y0, w: w, h: h }
+}
+
+/// Convert monitor-local logical `WindowRect` entries into clamped screenshot pixel rects.
+priv fn convert_snap_windows(
+    snap_windows: [enquadre.wayland_io.WindowRect],
+    win_w: i32,
+    win_h: i32,
+    img_w: i32,
+    img_h: i32,
+) -> Vec<enquadre.raster.RectI> {
+    let out: Vec<enquadre.raster.RectI> = []
+    if img_w <= 0 || img_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return out
+    }
+    let sx = img_w.to_f64() / win_w.to_f64()
+    let sy = img_h.to_f64() / win_h.to_f64()
+    for i in 0u64..snap_windows.len() {
+        let w = snap_windows[i]
+        if w.w <= 0 || w.h <= 0 { continue }
+        let x0 = (w.x.to_f64() * sx + 0.5).floor().to_i32()
+        let y0 = (w.y.to_f64() * sy + 0.5).floor().to_i32()
+        let x1 = ((w.x + w.w).to_f64() * sx + 0.5).floor().to_i32()
+        let y1 = ((w.y + w.h).to_f64() * sy + 0.5).floor().to_i32()
+        let raw = enquadre.raster.RectI {
+            x: x0
+            y: y0
+            w: x1 - x0
+            h: y1 - y0
+        }
+        let clamped = enquadre.raster.RectI.clamp(raw, img_w, img_h)
+        if !clamped.is_empty() {
+            out.push(clamped)
+        }
+    }
+    out
+}
+
+/// Find the smallest-area snap rectangle containing screenshot pixel `(px, py)`.
+priv fn find_snap_rect(rects: [enquadre.raster.RectI], px: i32, py: i32) -> Option<enquadre.raster.RectI> {
+    let best: Option<enquadre.raster.RectI> = .None
+    let best_area: i64 = std.i64.MAX
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        if px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
+            let area = r.w.to_i64() * r.h.to_i64()
+            if area > 0 && area < best_area {
+                best_area = area
+                best = .Some(r)
+            }
+        }
+    }
+    best
+}
+
+/// Compute floating action bar top-left position below the selection, flipping above near bottom edge.
+priv fn compute_action_bar_pos(
+    sel_win: enquadre.raster.RectI,
+    win_w: i32,
+    win_h: i32,
+    bar_w: i32,
+    bar_h: i32,
+) -> (i32, i32) {
+    let margin = 10
+    let gap = 10
+    let max_x = std.num.max(margin, win_w - bar_w - margin)
+    let max_y = std.num.max(margin, win_h - bar_h - margin)
+    let raw_x = sel_win.x + (sel_win.w - bar_w) / 2
+    let x = std.num.clamp(raw_x, margin, max_x)
+
+    let below_y = sel_win.y + sel_win.h + gap
+    if below_y + bar_h + margin <= win_h {
+        return (x, below_y)
+    }
+    let above_y = sel_win.y - bar_h - gap
+    if above_y >= margin {
+        return (x, above_y)
+    }
+    let inside_y = sel_win.y + sel_win.h - bar_h - margin
+    (x, std.num.clamp(inside_y, margin, max_y))
+}
+
+/// Compute magnifier card top-left position offset from cursor, flipping away from screen edges.
+priv fn compute_magnifier_pos(cx: i32, cy: i32, win_w: i32, win_h: i32, card_w: i32, card_h: i32) -> (i32, i32) {
+    let offset = 22
+    let margin = 10
+    let max_x = std.num.max(margin, win_w - card_w - margin)
+    let max_y = std.num.max(margin, win_h - card_h - margin)
+
+    let right_x = cx + offset
+    let x = if right_x + card_w + margin <= win_w {
+        right_x
+    } else {
+        std.num.clamp(cx - offset - card_w, margin, max_x)
+    }
+
+    let below_y = cy + offset
+    let y = if below_y + card_h + margin <= win_h {
+        below_y
+    } else {
+        std.num.clamp(cy - offset - card_h, margin, max_y)
+    }
+    (x, y)
+}
+
+/// Estimate pixel width of the `WxH` badge string for pure/test layout calculation.
+priv fn estimate_dims_width(w: i32, h: i32) -> i32 {
+    let s = "${w}x${h}"
+    std.num.max(48, s.len().to_i32() * 7)
+}
+
+/// Compute exact pill and button rectangles for the floating action bar.
+priv fn compute_bar_layout(
+    sel_win: enquadre.raster.RectI,
+    win_w: i32,
+    win_h: i32,
+    dims_w: i32,
+    btn_text_w: [i32; 4],
+) -> BarLayout {
+    let cur_x = BAR_PAD_X
+    let dims_x = cur_x
+    let safe_dims_w = std.num.max(48, dims_w)
+    cur_x += safe_dims_w + BAR_DIV_GAP
+    let div_x = cur_x
+    cur_x += BAR_DIV_W + BAR_DIV_GAP
+
+    let b0_w = std.num.max(36, btn_text_w[0]) + BAR_BTN_PAD_X * 2
+    let b0_x = cur_x
+    cur_x += b0_w + BAR_BTN_GAP
+
+    let b1_w = std.num.max(36, btn_text_w[1]) + BAR_BTN_PAD_X * 2
+    let b1_x = cur_x
+    cur_x += b1_w + BAR_BTN_GAP
+
+    let b2_w = std.num.max(36, btn_text_w[2]) + BAR_BTN_PAD_X * 2
+    let b2_x = cur_x
+    cur_x += b2_w + BAR_BTN_GAP
+
+    let b3_w = std.num.max(36, btn_text_w[3]) + BAR_BTN_PAD_X * 2
+    let b3_x = cur_x
+    cur_x += b3_w + BAR_PAD_X
+
+    let bar_w = cur_x
+    let (bx, by) = compute_action_bar_pos(sel_win, win_w, win_h, bar_w, BAR_H)
+    BarLayout {
+        rect: enquadre.raster.RectI { x: bx, y: by, w: bar_w, h: BAR_H }
+        dims_x
+        div_x
+        btn_x: [b0_x, b1_x, b2_x, b3_x]
+        btn_w: [b0_w, b1_w, b2_w, b3_w]
+    }
+}
+
+priv fn point_in_rect(r: enquadre.raster.RectI, x: i32, y: i32) -> bool {
+    if r.is_empty() { return false }
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Hit-test a window coordinate against the 4 action bar buttons (`0..3`, or `-1` if none).
+priv fn hit_test_bar_button(layout: BarLayout, x: i32, y: i32) -> i32 {
+    if !point_in_rect(layout.rect, x, y) {
+        return -1
+    }
+    let lx = x - layout.rect.x
+    let ly = y - layout.rect.y
+    if ly < BAR_BTN_Y || ly >= BAR_BTN_Y + BAR_BTN_H {
+        return -1
+    }
+    for i in 0u64..4u64 {
+        let bx = layout.btn_x[i]
+        let bw = layout.btn_w[i]
+        if lx >= bx && lx < bx + bw {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+/// Return true when the floating action bar should be visible and interactive.
+priv fn bar_is_visible(s: CaptureState) -> bool {
+    if !s.selection_locked || s.dragging || s.outcome.is_some() {
+        return false
+    }
+    if s.selection is .Some(r) {
+        !r.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Return true when the magnifier card should be displayed.
+priv fn magnifier_is_visible(s: CaptureState) -> bool {
+    s.magnifier && s.cursor_inside && !s.hovering_bar && s.img_w > 0 && s.img_h > 0
+}
+
+/// Return `(sel_x, sel_y, sel_w, sel_h, sel_mode)` in window coordinates for `present_capture`.
+priv fn compute_present_sel(s: CaptureState) -> (i32, i32, i32, i32, i32) {
+    if s.selection is .Some(r) && !r.is_empty() {
+        let wr = pixel_rect_to_window(r, s.win_w, s.win_h, s.img_w, s.img_h)
+        if !wr.is_empty() {
+            return (wr.x, wr.y, wr.w, wr.h, 1)
+        }
+    } else if !s.dragging && s.snap {
+        if s.hovered_snap is .Some(hr) && !hr.is_empty() {
+            let wr = pixel_rect_to_window(hr, s.win_w, s.win_h, s.img_w, s.img_h)
+            if !wr.is_empty() {
+                return (wr.x, wr.y, wr.w, wr.h, 2)
+            }
+        }
+    }
+    (0, 0, 0, 0, 0)
+}
+
+/// Return the Wayland cursor shape (`CURSOR_POINTER` over the action bar, `CURSOR_CROSSHAIR` elsewhere).
+priv fn desired_cursor_kind(s: CaptureState) -> u32 {
+    if s.hovering_bar {
+        enquadre.wl_window.CURSOR_POINTER
+    } else {
+        enquadre.wl_window.CURSOR_CROSSHAIR
+    }
+}
+
+priv fn update_bar_hover(mut s: CaptureState) {
+    let prev_hovering = s.hovering_bar
+    let prev_btn = s.hovered_btn
+    if bar_is_visible(s) && s.cursor_inside {
+        s.hovering_bar = point_in_rect(s.bar_layout.rect, s.cursor_lx, s.cursor_ly)
+        s.hovered_btn = hit_test_bar_button(s.bar_layout, s.cursor_lx, s.cursor_ly)
+    } else {
+        s.hovering_bar = false
+        s.hovered_btn = -1
+    }
+    if s.hovering_bar != prev_hovering || s.hovered_btn != prev_btn {
+        s.dirty = true
+    }
+}
+
+priv fn refresh_bar_layout(mut s: CaptureState, dims_w: i32) {
+    s.dims_text_w = std.num.max(48, dims_w)
+    if bar_is_visible(s) {
+        if s.selection is .Some(sel) && !sel.is_empty() {
+            let sel_win = pixel_rect_to_window(sel, s.win_w, s.win_h, s.img_w, s.img_h)
+            s.bar_layout = compute_bar_layout(sel_win, s.win_w, s.win_h, s.dims_text_w, s.btn_text_w)
+            update_bar_hover(mut s)
+            return
+        }
+    }
+    s.bar_layout = BarLayout {
+        rect: enquadre.raster.RectI { x: 0, y: 0, w: 0, h: 0 },
+        dims_x: 0,
+        div_x: 0,
+        btn_x: [0, 0, 0, 0],
+        btn_w: [0, 0, 0, 0],
+    }
+    update_bar_hover(mut s)
+}
+
+/// Construct an initial `CaptureState` from the screenshot, monitor, snap windows, config, and trigger.
+priv fn new_capture_state_sized(
+    screenshot: image.Image,
+    win_w: i32,
+    win_h: i32,
+    snap_windows: [enquadre.wayland_io.WindowRect],
+    cfg: enquadre.settings.Settings,
+    trigger: enquadre.settings.Trigger,
+) -> CaptureState {
+    let safe_w = std.num.max(1, win_w)
+    let safe_h = std.num.max(1, win_h)
+    let img_w = screenshot.w.to_i32()
+    let img_h = screenshot.h.to_i32()
+    let saved_region: Option<enquadre.raster.RectI> = match cfg.r#region {
+        .Some(r) => .Some(enquadre.raster.RectI { x: r.x, y: r.y, w: r.w, h: r.h })
+        .None => .None
+    }
+    let snap_rects = convert_snap_windows(snap_windows, safe_w, safe_h, img_w, img_h)
+    let init_color = enquadre.raster.sample_pixel(screenshot, 0, 0)
+    let init_hex = enquadre.raster.rgba_to_hex(init_color)
+    CaptureState {
+        win_w: safe_w
+        win_h: safe_h
+        img_w
+        img_h
+        snap: cfg.snap
+        magnifier: cfg.magnifier
+        quick_copy: enquadre.settings.should_quick_copy(cfg, trigger)
+        quick_save: enquadre.settings.should_quick_save(cfg, trigger)
+        saved_region
+        snap_rects
+        hovered_color: init_color
+        hovered_hex: init_hex
+    }
+}
+
+priv fn new_capture_state(
+    screenshot: image.Image,
+    mon: enquadre.wayland_io.MonitorInfo,
+    snap_windows: [enquadre.wayland_io.WindowRect],
+    cfg: enquadre.settings.Settings,
+    trigger: enquadre.settings.Trigger,
+) -> CaptureState {
+    let (lw, lh) = compute_logical_size(mon, screenshot)
+    new_capture_state_sized(screenshot, lw.to_i32(), lh.to_i32(), snap_windows, cfg, trigger)
+}
+
+/// Update window dimensions after a compositor resize and re-project snap windows and bar layout.
+priv fn apply_resize(
+    mut s: CaptureState,
+    new_w: i32,
+    new_h: i32,
+    snap_windows: [enquadre.wayland_io.WindowRect],
+) {
+    if new_w <= 0 || new_h <= 0 || (new_w == s.win_w && new_h == s.win_h) {
+        return
+    }
+    s.win_w = new_w
+    s.win_h = new_h
+    s.snap_rects = convert_snap_windows(snap_windows, s.win_w, s.win_h, s.img_w, s.img_h)
+    if s.cursor_inside {
+        s.cursor_lx = std.num.clamp(s.cursor_lx, 0, s.win_w - 1)
+        s.cursor_ly = std.num.clamp(s.cursor_ly, 0, s.win_h - 1)
+    }
+    refresh_bar_layout(mut s, s.dims_text_w)
+    s.dirty = true
+}
+
+/// Convert the final `CaptureState` into the public `CaptureResult`.
+priv fn state_into_result(s: CaptureState) -> CaptureResult {
+    let outcome = s.outcome ?? CaptureOutcome.Cancelled
+    let last_rect: Option<enquadre.raster.RectI> = match outcome {
+        CaptureOutcome.Copy { rect } => .Some(rect)
+        CaptureOutcome.Save { rect } => .Some(rect)
+        CaptureOutcome.CopyAndSave { rect } => .Some(rect)
+        CaptureOutcome.Edit { rect } => .Some(rect)
+        CaptureOutcome.Cancelled => .None
+        CaptureOutcome.PickHex { .. } => .None
+    }
+    CaptureResult {
+        outcome
+        updated_snap: s.snap
+        updated_magnifier: s.magnifier
+        last_rect
+    }
+}
+
+priv fn update_cursor(mut s: CaptureState, x: i32, y: i32, screenshot: image.Image) {
+    let max_x = std.num.max(0, s.win_w - 1)
+    let max_y = std.num.max(0, s.win_h - 1)
+    let cx = std.num.clamp(x, 0, max_x)
+    let cy = std.num.clamp(y, 0, max_y)
+    let was_inside = s.cursor_inside
+    let moved_win = !was_inside || cx != s.cursor_lx || cy != s.cursor_ly
+    s.cursor_inside = true
+    s.cursor_lx = cx
+    s.cursor_ly = cy
+    let (px, py) = logical_to_pixel_point(cx, cy, s.win_w, s.win_h, s.img_w, s.img_h)
+    if px != s.cursor_px || py != s.cursor_py || !was_inside {
+        s.cursor_px = px
+        s.cursor_py = py
+        let c = enquadre.raster.sample_pixel(screenshot, px, py)
+        if c != s.hovered_color {
+            s.hovered_color = c
+            s.hovered_hex = enquadre.raster.rgba_to_hex(c)
+        }
+    }
+    if moved_win && s.magnifier {
+        s.dirty = true
+    }
+}
+
+priv fn drag_rect_from_window(s: CaptureState, x0: i32, y0: i32, x1: i32, y1: i32) -> enquadre.raster.RectI {
+    let (px0, py0) = logical_to_pixel_edge(x0, y0, s.win_w, s.win_h, s.img_w, s.img_h)
+    let (px1, py1) = logical_to_pixel_edge(x1, y1, s.win_w, s.win_h, s.img_w, s.img_h)
+    let raw = enquadre.raster.RectI.from_points(px0, py0, px1, py1)
+    enquadre.raster.RectI.clamp(raw, s.img_w, s.img_h)
+}
+
+priv fn finalize_selection(mut s: CaptureState, rect: enquadre.raster.RectI) {
+    let clamped = enquadre.raster.RectI.clamp(rect, s.img_w, s.img_h)
+    if clamped.is_empty() {
+        s.selection = .None
+        s.selection_locked = false
+        refresh_bar_layout(mut s, 48)
+        s.dirty = true
+        return
+    }
+    s.selection = .Some(clamped)
+    s.selection_locked = true
+    s.hovered_snap = .None
+    if s.quick_copy && s.quick_save {
+        s.outcome = .Some(CaptureOutcome.CopyAndSave { rect: clamped })
+    } else if s.quick_copy {
+        s.outcome = .Some(CaptureOutcome.Copy { rect: clamped })
+    } else if s.quick_save {
+        s.outcome = .Some(CaptureOutcome.Save { rect: clamped })
+    } else {
+        refresh_bar_layout(mut s, estimate_dims_width(clamped.w, clamped.h))
+    }
+    s.dirty = true
+}
+
+priv fn trigger_bar_button(mut s: CaptureState, btn: i32) {
+    match btn {
+        0 => {
+            if s.selection is .Some(r) && !r.is_empty() {
+                s.outcome = .Some(CaptureOutcome.Copy { rect: r })
+            }
+        }
+        1 => {
+            if s.selection is .Some(r) && !r.is_empty() {
+                s.outcome = .Some(CaptureOutcome.Save { rect: r })
+            }
+        }
+        2 => {
+            if s.selection is .Some(r) && !r.is_empty() {
+                s.outcome = .Some(CaptureOutcome.Edit { rect: r })
+            }
+        }
+        3 => {
+            s.outcome = .Some(CaptureOutcome.Cancelled)
+        }
+        _ => ()
+    }
+}
+
+priv fn apply_nudge(mut s: CaptureState, dx: i32, dy: i32, resize: bool) {
+    if !s.selection_locked {
+        return
+    }
+    if s.selection is .Some(r) && !r.is_empty() {
+        let next = if resize {
+            let max_w = std.num.max(1, s.img_w - r.x)
+            let max_h = std.num.max(1, s.img_h - r.y)
+            let nw = std.num.clamp(r.w + dx, 1, max_w)
+            let nh = std.num.clamp(r.h + dy, 1, max_h)
+            enquadre.raster.RectI { x: r.x, y: r.y, w: nw, h: nh }
+        } else {
+            let max_x = std.num.max(0, s.img_w - r.w)
+            let max_y = std.num.max(0, s.img_h - r.h)
+            let nx = std.num.clamp(r.x + dx, 0, max_x)
+            let ny = std.num.clamp(r.y + dy, 0, max_y)
+            enquadre.raster.RectI { x: nx, y: ny, w: r.w, h: r.h }
+        }
+        if next != r {
+            s.selection = .Some(next)
+            let dw = if resize { estimate_dims_width(next.w, next.h) } else { s.dims_text_w }
+            refresh_bar_layout(mut s, dw)
+            s.dirty = true
+        }
+    }
+}
+
+priv fn lower_ascii(ch: i32) -> i32 {
+    if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+priv fn handle_key_down(mut s: CaptureState, key: i32, cp: u32, mods: i32) {
+    let has_ctrl = (mods & enquadre.wl_window.MOD_CTRL) != 0
+    let has_shift = (mods & enquadre.wl_window.MOD_SHIFT) != 0
+    let has_alt = (mods & enquadre.wl_window.MOD_ALT) != 0
+    let has_super = (mods & enquadre.wl_window.MOD_SUPER) != 0
+    let step = if has_ctrl { 10 } else { 1 }
+
+    if key == enquadre.wl_window.KEY_ESC {
+        s.outcome = .Some(CaptureOutcome.Cancelled)
+        return
+    }
+    if key == enquadre.wl_window.KEY_ENTER {
+        if s.selection is .Some(r) && !r.is_empty() {
+            s.outcome = .Some(CaptureOutcome.Copy { rect: r })
+        }
+        return
+    }
+    if key == enquadre.wl_window.KEY_LEFT {
+        apply_nudge(mut s, -step, 0, has_shift)
+        return
+    }
+    if key == enquadre.wl_window.KEY_RIGHT {
+        apply_nudge(mut s, step, 0, has_shift)
+        return
+    }
+    if key == enquadre.wl_window.KEY_UP {
+        apply_nudge(mut s, 0, -step, has_shift)
+        return
+    }
+    if key == enquadre.wl_window.KEY_DOWN {
+        apply_nudge(mut s, 0, step, has_shift)
+        return
+    }
+
+    let raw_ch = if key > 0 && key < 128 {
+        key
+    } else if cp > 0u32 && cp < 128u32 {
+        cp.to_i32()
+    } else {
+        0
+    }
+    let ch = lower_ascii(raw_ch)
+    if ch == 0 {
+        return
+    }
+
+    if has_ctrl {
+        if ch == 99 {
+            // Ctrl+C -> Copy
+            if s.selection is .Some(r) && !r.is_empty() {
+                s.outcome = .Some(CaptureOutcome.Copy { rect: r })
+            }
+        } else if ch == 115 {
+            // Ctrl+S -> Save
+            if s.selection is .Some(r) && !r.is_empty() {
+                s.outcome = .Some(CaptureOutcome.Save { rect: r })
+            }
+        }
+        return
+    }
+
+    if has_alt || has_super {
+        return
+    }
+
+    if ch == 101 {
+        // e -> Edit
+        if s.selection is .Some(r) && !r.is_empty() {
+            s.outcome = .Some(CaptureOutcome.Edit { rect: r })
+        }
+    } else if ch == 114 {
+        // r -> Restore saved region
+        if s.saved_region is .Some(raw) {
+            let clamped = enquadre.raster.RectI.clamp(raw, s.img_w, s.img_h)
+            if !clamped.is_empty() {
+                s.dragging = false
+                s.drag_moved = false
+                s.bar_mouse_down = false
+                s.bar_pressed_btn = -1
+                s.selection = .Some(clamped)
+                s.selection_locked = true
+                s.hovered_snap = .None
+                refresh_bar_layout(mut s, estimate_dims_width(clamped.w, clamped.h))
+                s.dirty = true
+            }
+        }
+    } else if ch == 119 {
+        // w -> Toggle window snap
+        s.snap = !s.snap
+        if !s.snap {
+            if s.hovered_snap.is_some() {
+                s.hovered_snap = .None
+                s.dirty = true
+            }
+        } else if s.cursor_inside && !s.dragging && !s.selection_locked {
+            let next_snap = find_snap_rect(s.snap_rects.view_of(), s.cursor_px, s.cursor_py)
+            if next_snap != s.hovered_snap {
+                s.hovered_snap = next_snap
+                s.dirty = true
+            }
+        }
+    } else if ch == 109 {
+        // m -> Toggle magnifier
+        s.magnifier = !s.magnifier
+        s.dirty = true
+    } else if ch == 99 {
+        // c (without Ctrl) -> PickHex
+        s.outcome = .Some(CaptureOutcome.PickHex { color: s.hovered_color })
+    }
+}
+
+/// Apply one `WlEvent` to `CaptureState`. Returns `true` when the overlay should close.
+priv fn step_event(mut s: CaptureState, ev: enquadre.wl_window.WlEvent, screenshot: image.Image) -> bool {
+    if s.outcome.is_some() {
+        return true
+    }
+    match ev {
+        enquadre.wl_window.WlEvent.MouseMove { x, y } => {
+            update_cursor(mut s, x, y, screenshot)
+            if s.dragging {
+                let dx = (s.cursor_lx - s.drag_start_lx).to_i64()
+                let dy = (s.cursor_ly - s.drag_start_ly).to_i64()
+                if dx * dx + dy * dy >= DRAG_THRESHOLD_SQ {
+                    s.drag_moved = true
+                }
+                if s.drag_moved {
+                    let r = drag_rect_from_window(s, s.drag_start_lx, s.drag_start_ly, s.cursor_lx, s.cursor_ly)
+                    let next_sel: Option<enquadre.raster.RectI> = if r.is_empty() { .None } else { .Some(r) }
+                    if next_sel != s.selection || s.hovered_snap.is_some() {
+                        s.selection = next_sel
+                        s.hovered_snap = .None
+                        s.dirty = true
+                    }
+                }
+            } else if s.selection_locked {
+                update_bar_hover(mut s)
+            } else {
+                let next_snap: Option<enquadre.raster.RectI> = if s.snap {
+                    find_snap_rect(s.snap_rects.view_of(), s.cursor_px, s.cursor_py)
+                } else {
+                    .None
+                }
+                if next_snap != s.hovered_snap {
+                    s.hovered_snap = next_snap
+                    s.dirty = true
+                }
+            }
+        }
+        enquadre.wl_window.WlEvent.MouseDown { x, y, button, .. } => {
+            if button == MOUSE_BTN_RIGHT {
+                s.outcome = .Some(CaptureOutcome.Cancelled)
+                return true
+            }
+            if button != MOUSE_BTN_LEFT {
+                return false
+            }
+            update_cursor(mut s, x, y, screenshot)
+            if bar_is_visible(s) && point_in_rect(s.bar_layout.rect, s.cursor_lx, s.cursor_ly) {
+                s.bar_mouse_down = true
+                s.bar_pressed_btn = hit_test_bar_button(s.bar_layout, s.cursor_lx, s.cursor_ly)
+                update_bar_hover(mut s)
+                return false
+            }
+            s.bar_mouse_down = false
+            s.bar_pressed_btn = -1
+            s.hovering_bar = false
+            s.hovered_btn = -1
+            s.dragging = true
+            s.drag_start_lx = s.cursor_lx
+            s.drag_start_ly = s.cursor_ly
+            s.drag_moved = false
+            s.selection_locked = false
+            s.selection = .None
+            if s.snap {
+                s.hovered_snap = find_snap_rect(s.snap_rects.view_of(), s.cursor_px, s.cursor_py)
+            } else {
+                s.hovered_snap = .None
+            }
+            s.dirty = true
+        }
+        enquadre.wl_window.WlEvent.MouseUp { x, y, button, .. } => {
+            if button != MOUSE_BTN_LEFT {
+                return false
+            }
+            if s.bar_mouse_down {
+                update_cursor(mut s, x, y, screenshot)
+                let pressed = s.bar_pressed_btn
+                s.bar_mouse_down = false
+                s.bar_pressed_btn = -1
+                let released = if bar_is_visible(s) {
+                    hit_test_bar_button(s.bar_layout, s.cursor_lx, s.cursor_ly)
+                } else {
+                    -1
+                }
+                update_bar_hover(mut s)
+                if pressed >= 0 && pressed == released {
+                    trigger_bar_button(mut s, pressed)
+                }
+                return s.outcome.is_some()
+            }
+            if !s.dragging {
+                return false
+            }
+            update_cursor(mut s, x, y, screenshot)
+            s.dragging = false
+            let dx = (s.cursor_lx - s.drag_start_lx).to_i64()
+            let dy = (s.cursor_ly - s.drag_start_ly).to_i64()
+            let moved = s.drag_moved || (dx * dx + dy * dy >= DRAG_THRESHOLD_SQ)
+            if moved {
+                let r = drag_rect_from_window(s, s.drag_start_lx, s.drag_start_ly, s.cursor_lx, s.cursor_ly)
+                finalize_selection(mut s, r)
+            } else {
+                let target: enquadre.raster.RectI = if s.snap {
+                    match find_snap_rect(s.snap_rects.view_of(), s.cursor_px, s.cursor_py) {
+                        .Some(win_r) => win_r
+                        .None => enquadre.raster.RectI { x: 0, y: 0, w: s.img_w, h: s.img_h }
+                    }
+                } else {
+                    enquadre.raster.RectI { x: 0, y: 0, w: s.img_w, h: s.img_h }
+                }
+                finalize_selection(mut s, target)
+            }
+        }
+        enquadre.wl_window.WlEvent.KeyDown { key, cp, mods } => {
+            handle_key_down(mut s, key, cp, mods)
+        }
+        enquadre.wl_window.WlEvent.Resize { .. } => {
+            // Handled via `apply_resize` by caller with snap_windows access.
+        }
+        enquadre.wl_window.WlEvent.Close => {
+            s.outcome = .Some(CaptureOutcome.Cancelled)
+        }
+    }
+    s.outcome.is_some()
+}
+
+/// Blit an opaque RGBA8 image `src` onto `dst` at `(dx, dy)` with bounds clipping.
+priv fn blit_opaque(mut dst: image.Image, src: image.Image, dx: i32, dy: i32) {
+    if src.w == 0u32 || src.h == 0u32 || dst.w == 0u32 || dst.h == 0u32 {
+        return
+    }
+    let sx0 = std.num.max(0, -dx)
+    let sy0 = std.num.max(0, -dy)
+    let sx1 = std.num.min(src.w.to_i32(), dst.w.to_i32() - dx)
+    let sy1 = std.num.min(src.h.to_i32(), dst.h.to_i32() - dy)
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return
+    }
+    let dst_w = dst.w.to_u64()
+    let src_w = src.w.to_u64()
+    for sy in sy0..sy1 {
+        let dst_row = (dy + sy).to_u64() * dst_w
+        let src_row = sy.to_u64() * src_w
+        for sx in sx0..sx1 {
+            let di = (dst_row + (dx + sx).to_u64()) * 4u64
+            let si = (src_row + sx.to_u64()) * 4u64
+            dst.pixels[di] = src.pixels[si]
+            dst.pixels[di + 1u64] = src.pixels[si + 1u64]
+            dst.pixels[di + 2u64] = src.pixels[si + 2u64]
+            dst.pixels[di + 3u64] = 255u8
+        }
+    }
+}
+
+/// Render the `168x198` RGBA8 magnifier card with zoomed pixel grid, color swatch, `#RRGGBB`, and `(x, y)`.
+priv fn build_magnifier_card(
+    screenshot: image.Image,
+    px: i32,
+    py: i32,
+    color: enquadre.raster.Rgba,
+    hex: str,
+) -> image.Image needs { enquadre.wl_window.WlHost } {
+    let card = enquadre.raster.new_image(
+        MAG_CARD_W.to_u32(),
+        MAG_CARD_H.to_u32(),
+        enquadre.raster.Rgba.rgba(0, 0, 0, 0),
+    )
+    enquadre.wl_window.draw_rounded_rect(
+        mut card,
+        0,
+        0,
+        MAG_CARD_W,
+        MAG_CARD_H,
+        8,
+        enquadre.raster.Rgba.rgba(0x16, 0x18, 0x1D, 248),
+        enquadre.raster.Rgba.rgb(0x2F, 0x35, 0x42),
+    )
+
+    // Subtle 1px frame around the 150x150 zoomed pixel grid
+    enquadre.raster.draw_rect_stroke(
+        mut card,
+        enquadre.raster.RectI { x: MAG_PAD_X - 1, y: MAG_PAD_Y - 1, w: MAG_IMG_PX + 2, h: MAG_IMG_PX + 2 },
+        enquadre.raster.Rgba.rgb(0x2B, 0x30, 0x3C),
+        1,
+    )
+    let mag_grid = enquadre.raster.build_magnifier(screenshot, px, py, MAG_GRID_RADIUS, MAG_CELL_PX)
+    blit_opaque(mut card, mag_grid, MAG_PAD_X, MAG_PAD_Y)
+
+    // 16x16 color swatch rounded rect
+    enquadre.wl_window.draw_rounded_rect(
+        mut card,
+        MAG_PAD_X,
+        MAG_SWATCH_Y,
+        MAG_SWATCH_SIZE,
+        MAG_SWATCH_SIZE,
+        4,
+        enquadre.raster.Rgba.rgb(color.r, color.g, color.b),
+        enquadre.raster.Rgba.rgb(0x4A, 0x50, 0x5E),
+    )
+
+    // Crisp 12px FreeType hex and coordinate labels
+    enquadre.wl_window.draw_text(
+        mut card,
+        MAG_TEXT_X,
+        MAG_HEX_Y,
+        hex,
+        12u32,
+        enquadre.raster.Rgba.rgb(0xF4, 0xF5, 0xF7),
+    )
+    enquadre.wl_window.draw_text(
+        mut card,
+        MAG_TEXT_X,
+        MAG_COORD_Y,
+        "(${px}, ${py})",
+        12u32,
+        enquadre.raster.Rgba.rgb(0x9C, 0xA3, 0xAF),
+    )
+    card
+}
+
+/// Render the compact floating action bar RGBA8 pill matching `layout`.
+priv fn build_action_bar_card(
+    sel_w: i32,
+    sel_h: i32,
+    layout: BarLayout,
+    hovered_btn: i32,
+) -> image.Image needs { enquadre.wl_window.WlHost } {
+    let bw = std.num.max(1, layout.rect.w)
+    let bh = std.num.max(1, layout.rect.h)
+    let card = enquadre.raster.new_image(
+        bw.to_u32(),
+        bh.to_u32(),
+        enquadre.raster.Rgba.rgba(0, 0, 0, 0),
+    )
+    enquadre.wl_window.draw_rounded_rect(
+        mut card,
+        0,
+        0,
+        bw,
+        bh,
+        BAR_RADIUS,
+        enquadre.raster.Rgba.rgba(0x18, 0x1A, 0x1F, 248),
+        enquadre.raster.Rgba.rgb(0x2E, 0x33, 0x3D),
+    )
+
+    // Left: dim badge `WxH` (12px)
+    let dims_str = "${sel_w}x${sel_h}"
+    let dims_y = (bh - 12) / 2 - 1
+    enquadre.wl_window.draw_text(
+        mut card,
+        layout.dims_x,
+        dims_y,
+        dims_str,
+        12u32,
+        enquadre.raster.Rgba.rgb(0x9C, 0xA3, 0xAF),
+    )
+
+    // Subtle vertical divider
+    let div_y = (bh - BAR_DIV_H) / 2
+    enquadre.raster.fill_rect_blend(
+        mut card,
+        enquadre.raster.RectI { x: layout.div_x, y: div_y, w: BAR_DIV_W, h: BAR_DIV_H },
+        enquadre.raster.Rgba.rgb(0x2E, 0x33, 0x3D),
+    )
+
+    // 4 action buttons: Copiar (primary), Guardar, Editar, Cancelar
+    let clear = enquadre.raster.Rgba.rgba(0, 0, 0, 0)
+    let text_y = BAR_BTN_Y + (BAR_BTN_H - 13) / 2 - 1
+
+    for i in 0u64..4u64 {
+        let idx = i.to_i32()
+        let is_hover = hovered_btn == idx
+        let bx = layout.btn_x[i]
+        let btn_w = layout.btn_w[i]
+
+        let (fill, border, fg) = if idx == 0 {
+            if is_hover {
+                (
+                    enquadre.raster.Rgba.rgb(0xF9, 0xFA, 0xFB),
+                    clear,
+                    enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17),
+                )
+            } else {
+                (
+                    enquadre.raster.Rgba.rgb(0xE5, 0xE7, 0xEB),
+                    clear,
+                    enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17),
+                )
+            }
+        } else if idx == 3 {
+            if is_hover {
+                (
+                    enquadre.raster.Rgba.rgb(0x2B, 0x30, 0x3B),
+                    clear,
+                    enquadre.raster.Rgba.rgb(0xE5, 0xE7, 0xEB),
+                )
+            } else {
+                (
+                    clear,
+                    clear,
+                    enquadre.raster.Rgba.rgb(0x9C, 0xA3, 0xAF),
+                )
+            }
+        } else {
+            if is_hover {
+                (
+                    enquadre.raster.Rgba.rgb(0x2B, 0x30, 0x3B),
+                    enquadre.raster.Rgba.rgb(0x42, 0x4A, 0x59),
+                    enquadre.raster.Rgba.rgb(0xF4, 0xF5, 0xF7),
+                )
+            } else {
+                (
+                    enquadre.raster.Rgba.rgb(0x21, 0x24, 0x2C),
+                    enquadre.raster.Rgba.rgb(0x32, 0x38, 0x44),
+                    enquadre.raster.Rgba.rgb(0xE5, 0xE7, 0xEB),
+                )
+            }
+        }
+
+        if fill.a > 0u8 || border.a > 0u8 {
+            enquadre.wl_window.draw_rounded_rect(
+                mut card,
+                bx,
+                BAR_BTN_Y,
+                btn_w,
+                BAR_BTN_H,
+                BAR_BTN_RADIUS,
+                fill,
+                border,
+            )
+        }
+        enquadre.wl_window.draw_text(
+            mut card,
+            bx + BAR_BTN_PAD_X,
+            text_y,
+            BAR_LABELS[i],
+            13u32,
+            fg,
+        )
+    }
+
+    card
+}
+
+/// Launch the interactive fullscreen Wayland layer-shell capture overlay and return the user's result.
+pub fn run_capture(
+    screenshot: image.Image,
+    mon: enquadre.wayland_io.MonitorInfo,
+    snap_windows: [enquadre.wayland_io.WindowRect],
+    cfg: enquadre.settings.Settings,
+    trigger: enquadre.settings.Trigger,
+) -> CaptureResult needs { enquadre.wl_window.WlHost } {
+    let (init_lw, init_lh) = compute_logical_size(mon, screenshot)
+    let opened = enquadre.wl_window.open_layer(mon.name, "enquadre-capture", init_lw, init_lh)
+    if !opened {
+        let fallback = new_capture_state_sized(
+            screenshot,
+            init_lw.to_i32(),
+            init_lh.to_i32(),
+            snap_windows,
+            cfg,
+            trigger,
+        )
+        return state_into_result(fallback)
+    }
+    defer enquadre.wl_window.close()
+
+    let (cfg_w, cfg_h, _) = enquadre.wl_window.window_size()
+    let win_w = if cfg_w > 0u32 { cfg_w } else { init_lw }
+    let win_h = if cfg_h > 0u32 { cfg_h } else { init_lh }
+
+    let state = new_capture_state_sized(
+        screenshot,
+        win_w.to_i32(),
+        win_h.to_i32(),
+        snap_windows,
+        cfg,
+        trigger,
+    )
+
+    // Measure the 4 static button labels once with FreeType
+    let w0 = enquadre.wl_window.measure_text(BAR_LABELS[0], 13u32).to_i32()
+    let w1 = enquadre.wl_window.measure_text(BAR_LABELS[1], 13u32).to_i32()
+    let w2 = enquadre.wl_window.measure_text(BAR_LABELS[2], 13u32).to_i32()
+    let w3 = enquadre.wl_window.measure_text(BAR_LABELS[3], 13u32).to_i32()
+    state.btn_text_w = [
+        if w0 > 0 { w0 } else { 42 },
+        if w1 > 0 { w1 } else { 52 },
+        if w2 > 0 { w2 } else { 38 },
+        if w3 > 0 { w3 } else { 56 },
+    ]
+
+    let active_cursor: u32 = enquadre.wl_window.CURSOR_CROSSHAIR
+    enquadre.wl_window.set_cursor(active_cursor)
+
+    let mag_card: Option<image.Image> = .None
+    let bar_card: Option<image.Image> = .None
+
+    // Initial startup present
+    let (s_x0, s_y0, s_w0, s_h0, s_m0) = compute_present_sel(state)
+    let _ = enquadre.wl_window.present_capture(
+        screenshot,
+        state.win_w.to_u32(),
+        state.win_h.to_u32(),
+        s_x0,
+        s_y0,
+        s_w0,
+        s_h0,
+        s_m0,
+        0,
+        0,
+        .None,
+        0,
+        0,
+        .None,
+    )
+    state.dirty = false
+
+    while state.outcome.is_none() {
+        let events = enquadre.wl_window.poll_events(16)
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            match ev {
+                enquadre.wl_window.WlEvent.Resize { w, h } => {
+                    apply_resize(mut state, w, h, snap_windows)
+                }
+                _ => {
+                    let prev_sel = state.selection
+                    let done = step_event(mut state, ev, screenshot)
+                    if done {
+                        break
+                    }
+                    if state.selection != prev_sel && bar_is_visible(state) {
+                        if state.selection is .Some(sel) {
+                            let dw = enquadre.wl_window.measure_text("${sel.w}x${sel.h}", 12u32).to_i32()
+                            let measured = if dw > 0 { dw } else { estimate_dims_width(sel.w, sel.h) }
+                            refresh_bar_layout(mut state, measured)
+                        }
+                    }
+                }
+            }
+        }
+
+        if state.outcome.is_some() {
+            break
+        }
+
+        let want_cursor = desired_cursor_kind(state)
+        if want_cursor != active_cursor {
+            enquadre.wl_window.set_cursor(want_cursor)
+            active_cursor = want_cursor
+        }
+
+        if !state.dirty {
+            continue
+        }
+
+        // Rebuild magnifier card only when visible and hovered pixel changed
+        let show_mag = magnifier_is_visible(state)
+        let mag_x = 0
+        let mag_y = 0
+        if show_mag {
+            if mag_card.is_none() || state.cursor_px != state.mag_last_px || state.cursor_py != state.mag_last_py {
+                mag_card = .Some(build_magnifier_card(
+                    screenshot,
+                    state.cursor_px,
+                    state.cursor_py,
+                    state.hovered_color,
+                    state.hovered_hex,
+                ))
+                state.mag_last_px = state.cursor_px
+                state.mag_last_py = state.cursor_py
+            }
+            let (mx, my) = compute_magnifier_pos(
+                state.cursor_lx,
+                state.cursor_ly,
+                state.win_w,
+                state.win_h,
+                MAG_CARD_W,
+                MAG_CARD_H,
+            )
+            mag_x = mx
+            mag_y = my
+        }
+
+        // Rebuild action bar card only when visible and selection dims or hovered button changed
+        let show_bar = bar_is_visible(state)
+        let bar_x = 0
+        let bar_y = 0
+        if show_bar {
+            if state.selection is .Some(sel) {
+                if bar_card.is_none() ||
+                   sel.w != state.bar_last_w ||
+                   sel.h != state.bar_last_h ||
+                   state.hovered_btn != state.bar_last_hover {
+                    bar_card = .Some(build_action_bar_card(sel.w, sel.h, state.bar_layout, state.hovered_btn))
+                    state.bar_last_w = sel.w
+                    state.bar_last_h = sel.h
+                    state.bar_last_hover = state.hovered_btn
+                }
+                bar_x = state.bar_layout.rect.x
+                bar_y = state.bar_layout.rect.y
+            }
+        }
+
+        let (sel_x, sel_y, sel_w, sel_h, sel_mode) = compute_present_sel(state)
+        let none_img: Option<image.Image> = .None
+        if show_mag && show_bar {
+            let _ = enquadre.wl_window.present_capture(
+                screenshot,
+                state.win_w.to_u32(),
+                state.win_h.to_u32(),
+                sel_x,
+                sel_y,
+                sel_w,
+                sel_h,
+                sel_mode,
+                mag_x,
+                mag_y,
+                mag_card,
+                bar_x,
+                bar_y,
+                bar_card,
+            )
+        } else if show_mag {
+            let _ = enquadre.wl_window.present_capture(
+                screenshot,
+                state.win_w.to_u32(),
+                state.win_h.to_u32(),
+                sel_x,
+                sel_y,
+                sel_w,
+                sel_h,
+                sel_mode,
+                mag_x,
+                mag_y,
+                mag_card,
+                0,
+                0,
+                none_img,
+            )
+        } else if show_bar {
+            let _ = enquadre.wl_window.present_capture(
+                screenshot,
+                state.win_w.to_u32(),
+                state.win_h.to_u32(),
+                sel_x,
+                sel_y,
+                sel_w,
+                sel_h,
+                sel_mode,
+                0,
+                0,
+                none_img,
+                bar_x,
+                bar_y,
+                bar_card,
+            )
+        } else {
+            let _ = enquadre.wl_window.present_capture(
+                screenshot,
+                state.win_w.to_u32(),
+                state.win_h.to_u32(),
+                sel_x,
+                sel_y,
+                sel_w,
+                sel_h,
+                sel_mode,
+                0,
+                0,
+                none_img,
+                0,
+                0,
+                none_img,
+            )
+        }
+        state.dirty = false
+    }
+
+    state_into_result(state)
+}

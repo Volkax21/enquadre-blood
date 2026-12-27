@@ -1,0 +1,8 @@
+/enquadre-blood
+/build/
+/target/
+*.o
+*.a
+*.so
+.blood-db*
+*.bak*

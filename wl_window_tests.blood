@@ -1,0 +1,124 @@
+namespace enquadre.wl_window
+
+test "decode_events decodes all event variants and respects count and buffer bounds" {
+    let key_a: u8 = 'a'
+    let raw: Vec<i32> = [
+        1, 120, 340, 0, 0, 0,
+        2, 50, 60, 1, 0, MOD_CTRL,
+        3, 55, 65, 2, 0, MOD_SHIFT | MOD_ALT,
+        4, key_a.to_i32(), 97, 0, 0, MOD_CTRL,
+        4, KEY_ESC, 0, 0, 0, 0,
+        5, 1920, 1080, 0, 0, 0,
+        6, 0, 0, 0, 0, 0,
+    ]
+    let evs = decode_events(raw, 7u32)
+    assert evs.len() == 7u64
+    assert evs[0] == WlEvent.MouseMove { x: 120, y: 340 }
+    assert evs[1] == WlEvent.MouseDown { x: 50, y: 60, button: 1, mods: MOD_CTRL }
+    assert evs[2] == WlEvent.MouseUp { x: 55, y: 65, button: 2, mods: MOD_SHIFT | MOD_ALT }
+    assert evs[3] == WlEvent.KeyDown { key: key_a.to_i32(), cp: 97u32, mods: MOD_CTRL }
+    assert evs[4] == WlEvent.KeyDown { key: KEY_ESC, cp: 0u32, mods: 0 }
+    assert evs[5] == WlEvent.Resize { w: 1920, h: 1080 }
+    assert evs[6] == WlEvent.Close
+
+    // Count capped by available raw elements
+    let capped = decode_events(raw, 99u32)
+    assert capped.len() == 7u64
+
+    // Zero or short raw slice returns empty
+    let short: Vec<i32> = [1, 2, 3]
+    assert decode_events(short, 1u32).is_empty()
+}
+
+test "draw_rounded_rect renders filled interior, clipped corners, and anti-aliased border" {
+    let bg = enquadre.raster.Rgba.rgba(0, 0, 0, 0)
+    let fill = enquadre.raster.Rgba.rgba(24, 28, 36, 255)
+    let border = enquadre.raster.Rgba.rgba(240, 244, 248, 255)
+    let img = enquadre.raster.new_image(80u32, 40u32, bg)
+
+    draw_rounded_rect(mut img, 4, 4, 72, 32, 10, fill, border)
+
+    // Center pixel must match fill
+    let center = enquadre.raster.sample_pixel(img, 40, 20)
+    assert center == fill
+
+    // Outer top-left corner of the bounding box (4, 4) is outside radius=10 arc -> transparent
+    let corner = enquadre.raster.sample_pixel(img, 4, 4)
+    assert corner.a == 0u8
+
+    // Top straight edge at (40, 4) must be border color
+    let top_edge = enquadre.raster.sample_pixel(img, 40, 4)
+    assert top_edge == border
+
+    // Pixel outside the box must remain untouched
+    let outside = enquadre.raster.sample_pixel(img, 0, 0)
+    assert outside.a == 0u8
+
+    // At least one corner arc pixel must have intermediate AA coverage (0 < a < 255)
+    let aa_count = 0u32
+    for py in 4i32..14i32 {
+        for px in 4i32..14i32 {
+            let p = enquadre.raster.sample_pixel(img, px, py)
+            if p.a > 0u8 && p.a < 255u8 {
+                aa_count += 1u32
+            }
+        }
+    }
+    assert aa_count > 0u32
+}
+
+test "freetype measure_text and draw_text render anti-aliased pixels" {
+    provide { WlHost } {
+        let w_short = measure_text("Hi", 16u32)
+        let w_long = measure_text("Hello Wayland!", 16u32)
+        assert w_short > 0u32
+        assert w_long > w_short
+        assert measure_text("", 16u32) == 0u32
+
+        let bg = enquadre.raster.Rgba.rgba(16, 18, 22, 255)
+        let fg = enquadre.raster.Rgba.rgba(245, 247, 250, 255)
+        let img = enquadre.raster.new_image(200u32, 48u32, bg)
+
+        draw_text(mut img, 10, 12, "Enquadre 1920x1080", 16u32, fg)
+
+        let lit = 0u32
+        let aa = 0u32
+        for py in 0i32..48i32 {
+            for px in 0i32..200i32 {
+                let p = enquadre.raster.sample_pixel(img, px, py)
+                if p.r > bg.r {
+                    lit += 1u32
+                    if p.r < fg.r {
+                        aa += 1u32
+                    }
+                }
+            }
+        }
+        assert lit > 50u32
+        assert aa > 10u32
+
+        // UTF-8 multi-byte characters (e.g. multiplication sign used in dimension badges)
+        let utf8_w = measure_text("1920×1080 · Café", 14u32)
+        assert utf8_w > 0u32
+        let badge = enquadre.raster.new_image(180u32, 32u32, enquadre.raster.Rgba.rgba(0, 0, 0, 0))
+        draw_rounded_rect(
+            mut badge,
+            0,
+            0,
+            180,
+            32,
+            8,
+            enquadre.raster.Rgba.rgba(20, 22, 28, 220),
+            enquadre.raster.Rgba.rgba(255, 255, 255, 40),
+        )
+        draw_text(mut badge, 10, 8, "1920×1080", 14u32, fg)
+        let center_badge = enquadre.raster.sample_pixel(badge, 90, 16)
+        assert center_badge.a >= 220u8
+
+        // Default window_size before any window is opened reports scale_milli = 1000
+        let (ww, wh, scale_milli) = window_size()
+        assert ww == 0u32
+        assert wh == 0u32
+        assert scale_milli == 1000u32
+    }
+}

@@ -1,0 +1,318 @@
+namespace enquadre.wl_window
+
+pub const KEY_ESC: i32 = 1001
+pub const KEY_ENTER: i32 = 1002
+pub const KEY_BACKSPACE: i32 = 1003
+pub const KEY_TAB: i32 = 1004
+pub const KEY_LEFT: i32 = 1005
+pub const KEY_RIGHT: i32 = 1006
+pub const KEY_UP: i32 = 1007
+pub const KEY_DOWN: i32 = 1008
+pub const KEY_DELETE: i32 = 1009
+
+pub const MOD_CTRL: i32 = 1
+pub const MOD_SHIFT: i32 = 2
+pub const MOD_ALT: i32 = 4
+pub const MOD_SUPER: i32 = 8
+
+pub const CURSOR_DEFAULT: u32 = 0u32
+pub const CURSOR_CROSSHAIR: u32 = 1u32
+pub const CURSOR_POINTER: u32 = 2u32
+pub const CURSOR_TEXT: u32 = 3u32
+
+@derive(Copy, Eq)
+pub enum WlEvent {
+    MouseMove { x: i32, y: i32 }
+    MouseDown { x: i32, y: i32, button: i32, mods: i32 }
+    MouseUp { x: i32, y: i32, button: i32, mods: i32 }
+    KeyDown { key: i32, cp: u32, mods: i32 }
+    Resize { w: i32, h: i32 }
+    Close
+}
+
+/// Native Wayland `wl_shm` windowing + FreeType text FFI surface.
+pub extern service WlHost {
+    fn open_layer(output: [u8], ns: [u8], width: u32, height: u32) -> u32 = "enquadre_wl_open_layer"
+    fn open_xdg(title: [u8], app_id: [u8], width: u32, height: u32, min_w: u32, min_h: u32) -> u32 = "enquadre_wl_open_xdg"
+    fn set_cursor(kind: u32) = "enquadre_wl_set_cursor"
+    fn get_size(mut out_dims: [u32]) = "enquadre_wl_get_size"
+    fn present_rgba(rgba: [u8], w: u32, h: u32) -> u32 = "enquadre_wl_present_rgba"
+    fn present_capture(src_rgba: [u8], src_w: u32, src_h: u32, win_w: u32, win_h: u32, params: [i32], mag_rgba: [u8], bar_rgba: [u8]) -> u32 = "enquadre_wl_present_capture"
+    fn poll_events(mut out_ev: [i32], wait_ms: i32) -> u32 = "enquadre_wl_poll_events"
+    fn close() = "enquadre_wl_close"
+    fn ft_measure(text: [u8], px_size: u32) -> u32 = "enquadre_ft_measure"
+    fn ft_draw(mut rgba: [u8], img_w: u32, img_h: u32, x: i32, y: i32, text: [u8], px_size: u32, rgba_color: u32) = "enquadre_ft_draw"
+}
+
+/// Opens a fullscreen `wlr-layer-shell` overlay surface on `output`.
+pub fn open_layer(output: str, namespace_name: str, w: u32, h: u32) -> bool needs { WlHost } {
+    WlHost.open_layer(std.bytes.of_str(output), std.bytes.of_str(namespace_name), w, h) != 0u32
+}
+
+/// Opens a regular `xdg-shell` toplevel window.
+pub fn open_xdg(title: str, app_id: str, w: u32, h: u32, min_w: u32, min_h: u32) -> bool needs { WlHost } {
+    WlHost.open_xdg(std.bytes.of_str(title), std.bytes.of_str(app_id), w, h, min_w, min_h) != 0u32
+}
+
+/// Sets the active pointer cursor shape (`CURSOR_*`).
+pub fn set_cursor(kind: u32) needs { WlHost } {
+    WlHost.set_cursor(kind)
+}
+
+/// Returns `(width, height, scale_milli)` for the active window.
+pub fn window_size() -> (u32, u32, u32) needs { WlHost } {
+    let dims: Vec<u32> = [0u32, 0u32, 1000u32]
+    WlHost.get_size(mut dims)
+    (dims[0], dims[1], dims[2])
+}
+
+/// Presents an RGBA8 image to the active Wayland surface.
+pub fn present_rgba(img: image.Image) -> bool needs { WlHost } {
+    WlHost.present_rgba(img.pixels, img.w, img.h) != 0u32
+}
+
+/// Composites and presents the fullscreen capture overlay in a single C pass.
+pub fn present_capture(
+    src: image.Image,
+    win_w: u32,
+    win_h: u32,
+    sel_x: i32,
+    sel_y: i32,
+    sel_w: i32,
+    sel_h: i32,
+    sel_mode: i32,
+    mag_x: i32,
+    mag_y: i32,
+    mag_img: Option<image.Image>,
+    bar_x: i32,
+    bar_y: i32,
+    bar_img: Option<image.Image>,
+) -> bool needs { WlHost } {
+    let empty_mag: Vec<u8> = []
+    let empty_bar: Vec<u8> = []
+    let mag_w = if mag_img is .Some(m) { m.w.to_i32() } else { 0i32 }
+    let mag_h = if mag_img is .Some(m) { m.h.to_i32() } else { 0i32 }
+    let bar_w = if bar_img is .Some(b) { b.w.to_i32() } else { 0i32 }
+    let bar_h = if bar_img is .Some(b) { b.h.to_i32() } else { 0i32 }
+    let params: Vec<i32> = [
+        sel_x, sel_y, sel_w, sel_h, sel_mode,
+        mag_x, mag_y, mag_w, mag_h,
+        bar_x, bar_y, bar_w, bar_h,
+    ]
+    let ok = match mag_img {
+        .Some(m) => match bar_img {
+            .Some(b) => WlHost.present_capture(src.pixels, src.w, src.h, win_w, win_h, params, m.pixels, b.pixels)
+            .None => WlHost.present_capture(src.pixels, src.w, src.h, win_w, win_h, params, m.pixels, empty_bar)
+        }
+        .None => match bar_img {
+            .Some(b) => WlHost.present_capture(src.pixels, src.w, src.h, win_w, win_h, params, empty_mag, b.pixels)
+            .None => WlHost.present_capture(src.pixels, src.w, src.h, win_w, win_h, params, empty_mag, empty_bar)
+        }
+    }
+    ok != 0u32
+}
+
+/// Decodes raw 6-int event records returned by `enquadre_wl_poll_events`.
+pub fn decode_events(raw: [i32], count: u32) -> Vec<WlEvent> {
+    let max_records = raw.len() / 6u64
+    let n = std.num.min(count.to_u64(), max_records)
+    let out: Vec<WlEvent> = Vec.with_capacity<WlEvent>(n)
+    for i in 0u64..n {
+        let base = i * 6u64
+        let kind = raw[base]
+        let a = raw[base + 1u64]
+        let b = raw[base + 2u64]
+        let c = raw[base + 3u64]
+        let mods = raw[base + 5u64]
+        match kind {
+            1 => out.push(WlEvent.MouseMove { x: a, y: b })
+            2 => out.push(WlEvent.MouseDown { x: a, y: b, button: c, mods: mods })
+            3 => out.push(WlEvent.MouseUp { x: a, y: b, button: c, mods: mods })
+            4 => {
+                let cp = if b > 0 { b.to_u32() } else { 0u32 }
+                out.push(WlEvent.KeyDown { key: a, cp: cp, mods: mods })
+            }
+            5 => out.push(WlEvent.Resize { w: a, h: b })
+            6 => out.push(WlEvent.Close)
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Polls Wayland events, blocking up to `wait_ms` milliseconds if none are queued.
+pub fn poll_events(wait_ms: i32) -> Vec<WlEvent> needs { WlHost } {
+    let raw = Vec.filled<i32>(384u64, 0i32)
+    let count = WlHost.poll_events(mut raw, wait_ms)
+    if count == 0u32 {
+        return []
+    }
+    decode_events(raw, count)
+}
+
+/// Closes the active Wayland window and frees all associated buffers.
+pub fn close() needs { WlHost } {
+    WlHost.close()
+}
+
+/// Measures UTF-8 text advance width in pixels using FreeType.
+pub fn measure_text(text: str, px_size: u32) -> u32 needs { WlHost } {
+    if text.is_empty() || px_size == 0u32 {
+        return 0u32
+    }
+    WlHost.ft_measure(std.bytes.of_str(text), px_size)
+}
+
+/// Draws anti-aliased UTF-8 text onto `img` with top-left at `(x, y)`.
+pub fn draw_text(
+    mut img: image.Image,
+    x: i32,
+    y: i32,
+    text: str,
+    px_size: u32,
+    color: enquadre.raster.Rgba,
+) needs { WlHost } {
+    if text.is_empty() || px_size == 0u32 || color.a == 0u8 || img.w == 0u32 || img.h == 0u32 {
+        return
+    }
+    let packed: u32 =
+        (color.r.to_u32() << 24u32) |
+        (color.g.to_u32() << 16u32) |
+        (color.b.to_u32() << 8u32) |
+        color.a.to_u32()
+    WlHost.ft_draw(mut img.pixels, img.w, img.h, x, y, std.bytes.of_str(text), px_size, packed)
+}
+
+priv fn scale_alpha_cov(a: u8, cov: f64) -> u8 {
+    if cov <= 0.0 || a == 0u8 {
+        return 0u8
+    }
+    if cov >= 1.0 {
+        return a
+    }
+    let v = (a.to_f64() * cov + 0.5).to_u32()
+    std.num.min(255u32, v).to_u8()
+}
+
+priv fn blend_pixel_fast(mut pixels: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0u8 {
+        return
+    }
+    if a == 255u8 {
+        pixels[idx] = r
+        pixels[idx + 1u64] = g
+        pixels[idx + 2u64] = b
+        pixels[idx + 3u64] = 255u8
+        return
+    }
+    let sa = a.to_u32()
+    let da = pixels[idx + 3u64].to_u32()
+    let inv = 255u32 - sa
+    if da == 255u32 {
+        pixels[idx] = ((r.to_u32() * sa + pixels[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 1u64] = ((g.to_u32() * sa + pixels[idx + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 2u64] = ((b.to_u32() * sa + pixels[idx + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 3u64] = 255u8
+    } else if da == 0u32 {
+        pixels[idx] = r
+        pixels[idx + 1u64] = g
+        pixels[idx + 2u64] = b
+        pixels[idx + 3u64] = a
+    } else {
+        let da_term = (da * inv + 127u32) / 255u32
+        let out_a = std.num.min(255u32, sa + da_term)
+        if out_a > 0u32 {
+            pixels[idx] = ((r.to_u32() * sa + pixels[idx].to_u32() * da_term + out_a / 2u32) / out_a).to_u8()
+            pixels[idx + 1u64] = ((g.to_u32() * sa + pixels[idx + 1u64].to_u32() * da_term + out_a / 2u32) / out_a).to_u8()
+            pixels[idx + 2u64] = ((b.to_u32() * sa + pixels[idx + 2u64].to_u32() * da_term + out_a / 2u32) / out_a).to_u8()
+            pixels[idx + 3u64] = out_a.to_u8()
+        }
+    }
+}
+
+/// Draws a crisp SDF-antialiased rounded rectangle with optional 1px inner border.
+pub fn draw_rounded_rect(
+    mut img: image.Image,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    fill: enquadre.raster.Rgba,
+    border: enquadre.raster.Rgba,
+) {
+    if w <= 0 || h <= 0 || img.w == 0u32 || img.h == 0u32 {
+        return
+    }
+    if fill.a == 0u8 && border.a == 0u8 {
+        return
+    }
+    let max_r = std.num.min(w, h) / 2
+    let r = std.num.clamp(radius, 0, max_r)
+
+    let x0 = std.num.max(0, x - 1)
+    let y0 = std.num.max(0, y - 1)
+    let x1 = std.num.min(img.w.to_i32(), x + w + 1)
+    let y1 = std.num.min(img.h.to_i32(), y + h + 1)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+
+    let hx = w.to_f64() * 0.5
+    let hy = h.to_f64() * 0.5
+    let cx = x.to_f64() + hx
+    let cy = y.to_f64() + hy
+    let rf = r.to_f64()
+    let bx = hx - rf
+    let by = hy - rf
+
+    let inner_y0 = y + 2
+    let inner_y1 = y + h - 2
+    let inner_x0 = x + r + 2
+    let inner_x1 = x + w - r - 2
+    let has_fast_interior = fill.a > 0u8 && inner_x0 < inner_x1 && inner_y0 < inner_y1
+
+    let stride = img.w.to_u64()
+    let max_len = img.pixels.len()
+
+    for py in y0..y1 {
+        let dy = (py.to_f64() + 0.5 - cy).abs()
+        let qy = dy - by
+        let oy = std.f64.max(qy, 0.0)
+        let oy2 = oy * oy
+        let row_base = py.to_u64() * stride
+        let in_fast_y = has_fast_interior && py >= inner_y0 && py < inner_y1
+
+        for px in x0..x1 {
+            let idx = (row_base + px.to_u64()) * 4u64
+            if idx + 3u64 >= max_len {
+                continue
+            }
+            if in_fast_y && px >= inner_x0 && px < inner_x1 {
+                blend_pixel_fast(mut img.pixels, idx, fill.r, fill.g, fill.b, fill.a)
+                continue
+            }
+            let dx = (px.to_f64() + 0.5 - cx).abs()
+            let qx = dx - bx
+            let ox = std.f64.max(qx, 0.0)
+            let d = (ox * ox + oy2).sqrt() + std.f64.min(std.f64.max(qx, qy), 0.0) - rf
+
+            if d >= 0.5 {
+                continue
+            }
+            let outer_cov = std.f64.clamp(0.5 - d, 0.0, 1.0)
+            if fill.a > 0u8 {
+                let fa = scale_alpha_cov(fill.a, outer_cov)
+                blend_pixel_fast(mut img.pixels, idx, fill.r, fill.g, fill.b, fa)
+            }
+            if border.a > 0u8 {
+                let inner_cov = std.f64.clamp(-0.5 - d, 0.0, 1.0)
+                let border_cov = std.f64.max(0.0, outer_cov - inner_cov)
+                if border_cov > 0.0 {
+                    let ba = scale_alpha_cov(border.a, border_cov)
+                    blend_pixel_fast(mut img.pixels, idx, border.r, border.g, border.b, ba)
+                }
+            }
+        }
+    }
+}

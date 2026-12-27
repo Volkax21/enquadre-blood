@@ -1,0 +1,214 @@
+namespace enquadre
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    write_stdout(
+        "Enquadre Blood 0.1.0 - Captura y editor nativo para Hyprland/Wayland\n\nUso:\n  enquadre [--capture]           Abrir overlay de captura (Copiar / Guardar / Editar)\n  enquadre --capture --copy      Copia rapida al soltar\n  enquadre --capture --save      Guardado rapido al soltar\n  enquadre --countdown <seg>     Esperar N segundos antes de capturar\n  enquadre <imagen.png>          Abrir imagen directo en el editor\n  enquadre --version             Mostrar version\n"
+    )
+}
+
+priv fn sleep_seconds(sec: u32) needs { std.sys.Process } {
+    if sec == 0u32 {
+        return
+    }
+    let cmd = std.sys.command("sleep")
+    cmd.args.push("${sec}")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+priv fn encode_png(img: image.Image) -> Option<Vec<u8>> {
+    let res = try image.png_encode(img)
+    match move res {
+        .Ok(bytes) => .Some(move bytes)
+        .Err(_) => .None
+    }
+}
+
+priv fn handle_after_cmd(cfg: enquadre.settings.Settings, saved_path: str) -> bool needs { std.sys.Process } {
+    let .Some(tpl) = cfg.after_cmd else {
+        return false
+    }
+    if enquadre.wayland_io.run_after_command(tpl, saved_path) is .Some(url) {
+        let _ = enquadre.wayland_io.copy_text_to_clipboard(url)
+        return true
+    }
+    false
+}
+
+priv fn export_copy(img: image.Image, cfg: enquadre.settings.Settings) -> str needs { std.sys.Process, std.sys.Fs } {
+    let .Some(png) = encode_png(img) else {
+        return "Error al codificar PNG"
+    }
+    let ok = enquadre.wayland_io.copy_png_to_clipboard(png)
+    if ok {
+        if cfg.notifications {
+            enquadre.wayland_io.send_notification("Captura copiada", "Imagen copiada al portapapeles")
+        }
+        return "Copiado al portapapeles"
+    }
+    "Error al copiar al portapapeles"
+}
+
+priv fn export_save(img: image.Image, cfg: enquadre.settings.Settings, also_copy: bool) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Some(png) = encode_png(img) else {
+        return "Error al codificar PNG"
+    }
+    let folder = enquadre.settings.resolve_save_folder(cfg)
+    let .Some(path) = enquadre.wayland_io.save_png_to_folder(folder, png) else {
+        return "Error al guardar en $folder"
+    }
+    let copied_url = handle_after_cmd(cfg, path)
+    if also_copy && !copied_url {
+        let _ = enquadre.wayland_io.copy_png_to_clipboard(png)
+    }
+    if cfg.notifications {
+        let title = if also_copy { "Captura guardada y copiada" } else { "Captura guardada" }
+        enquadre.wayland_io.send_notification(title, path)
+    }
+    if copied_url {
+        return "Guardado y enlace copiado"
+    }
+    "Guardado: $path"
+}
+
+priv fn launch_editor(initial: image.Image, cfg: enquadre.settings.Settings) needs { std.sys.Env, std.sys.Process, std.sys.Fs, enquadre.wl_window.WlHost } {
+    enquadre.editor_ui.run_editor(initial) { move action =>
+        match move action {
+            .Copy { img } => export_copy(img, cfg)
+            .Save { img } => export_save(img, cfg, false)
+            .PickHex { color } => {
+                let hex = enquadre.raster.rgba_to_hex(color)
+                let _ = enquadre.wayland_io.copy_text_to_clipboard(hex)
+                if cfg.notifications {
+                    enquadre.wayland_io.send_notification("Color copiado", hex)
+                }
+                "Color $hex copiado"
+            }
+        }
+    }
+}
+
+priv fn run_open_file(path: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, enquadre.wl_window.WlHost } {
+    let bytes_res = try std.sys.Fs.read(path)
+    let bytes = match move bytes_res {
+        .Ok(b) => move b
+        .Err(_) => {
+            std.sys.Stdio.eprintln("enquadre: no se pudo leer '$path'")
+            return 1u8
+        }
+    }
+    let img_res = try image.decode(bytes, image.Caps {})
+    let img = match move img_res {
+        .Ok(im) => move im
+        .Err(_) => {
+            std.sys.Stdio.eprintln("enquadre: no se pudo decodificar la imagen '$path'")
+            return 1u8
+        }
+    }
+    let cfg = enquadre.settings.load_settings()
+    launch_editor(img, cfg)
+    0u8
+}
+
+priv fn run_capture_flow(trigger: enquadre.settings.Trigger, delay_override: Option<u32>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, enquadre.wl_window.WlHost, enquadre.wayland_io.NativeIo } {
+    let cfg = enquadre.settings.load_settings()
+    let delay = delay_override ?? cfg.delay
+    if delay > 0u32 {
+        sleep_seconds(delay)
+    }
+
+    let .Some(mon) = enquadre.wayland_io.query_active_monitor_fast() else {
+        std.sys.Stdio.eprintln("enquadre: no se encontro monitor activo via Hyprland")
+        return 1u8
+    }
+
+    let snap_windows = enquadre.wayland_io.query_snap_windows_fast(mon)
+
+    let .Some(screenshot) = enquadre.wayland_io.capture_monitor_rgba(mon.name, cfg.cursor) else {
+        std.sys.Stdio.eprintln("enquadre: fallo la captura en ${mon.name}")
+        return 1u8
+    }
+
+    let res = enquadre.capture_ui.run_capture(screenshot, mon, snap_windows, cfg, trigger)
+
+    let next_cfg = cfg.clone()
+    let changed = false
+    if next_cfg.snap != res.updated_snap {
+        next_cfg.snap = res.updated_snap
+        changed = true
+    }
+    if next_cfg.magnifier != res.updated_magnifier {
+        next_cfg.magnifier = res.updated_magnifier
+        changed = true
+    }
+    if res.last_rect is .Some(r) {
+        if !r.is_empty() {
+            next_cfg.r#region = .Some(enquadre.settings.SavedRegion {
+                monitor: mon.name.clone(),
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            })
+            changed = true
+        }
+    }
+    if changed {
+        enquadre.settings.save_settings(next_cfg)
+    }
+
+    match res.outcome {
+        .Cancelled => 0u8
+        .PickHex { color } => {
+            let hex = enquadre.raster.rgba_to_hex(color)
+            let _ = enquadre.wayland_io.copy_text_to_clipboard(hex)
+            if next_cfg.notifications {
+                enquadre.wayland_io.send_notification("Color copiado", hex)
+            }
+            0u8
+        }
+        .Copy { rect } => {
+            let cropped = enquadre.raster.crop_image(screenshot, rect)
+            let _ = export_copy(cropped, next_cfg)
+            0u8
+        }
+        .Save { rect } => {
+            let cropped = enquadre.raster.crop_image(screenshot, rect)
+            let _ = export_save(cropped, next_cfg, false)
+            0u8
+        }
+        .CopyAndSave { rect } => {
+            let cropped = enquadre.raster.crop_image(screenshot, rect)
+            let _ = export_save(cropped, next_cfg, true)
+            0u8
+        }
+        .Edit { rect } => {
+            let cropped = enquadre.raster.crop_image(screenshot, rect)
+            launch_editor(cropped, next_cfg)
+            0u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, enquadre.wl_window.WlHost, enquadre.wayland_io.NativeIo } {
+        let args = std.os.args()
+        match enquadre.settings.parse_cli(args) {
+            .Version => {
+                write_stdout("Enquadre Blood 0.1.0\n")
+                0u8
+            }
+            .Help => {
+                print_help()
+                0u8
+            }
+            .OpenFile { path } => run_open_file(path)
+            .Capture { trigger, delay_override } => run_capture_flow(trigger, delay_override)
+        }
+    }
+}

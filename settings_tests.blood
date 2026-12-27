@@ -1,0 +1,292 @@
+namespace enquadre.settings
+
+priv fn env_from(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "parse_cli defaults and capture flags" {
+    let empty: Vec<str> = []
+    assert parse_cli(empty) == CliAction.Capture { trigger: .Main, delay_override: .None }
+
+    let cap: Vec<str> = ["--capture"]
+    assert parse_cli(cap) == CliAction.Capture { trigger: .Main, delay_override: .None }
+
+    let cap_copy: Vec<str> = ["--capture", "--copy"]
+    assert parse_cli(cap_copy) == CliAction.Capture { trigger: .Copy, delay_override: .None }
+
+    let cap_save: Vec<str> = ["--capture", "--save"]
+    assert parse_cli(cap_save) == CliAction.Capture { trigger: .Save, delay_override: .None }
+
+    let copy_only: Vec<str> = ["--copy"]
+    assert parse_cli(copy_only) == CliAction.Capture { trigger: .Copy, delay_override: .None }
+
+    let save_only: Vec<str> = ["--save"]
+    assert parse_cli(save_only) == CliAction.Capture { trigger: .Save, delay_override: .None }
+}
+
+test "parse_cli countdown" {
+    let c1: Vec<str> = ["--countdown", "3"]
+    assert parse_cli(c1) == CliAction.Capture { trigger: .Main, delay_override: .Some(3) }
+
+    let c2: Vec<str> = ["--capture", "--copy", "--countdown", "5"]
+    assert parse_cli(c2) == CliAction.Capture { trigger: .Copy, delay_override: .Some(5) }
+
+    let c3: Vec<str> = ["--countdown=0", "--save"]
+    assert parse_cli(c3) == CliAction.Capture { trigger: .Save, delay_override: .Some(0) }
+
+    let c_bad: Vec<str> = ["--countdown", "nope"]
+    assert parse_cli(c_bad) == CliAction.Capture { trigger: .Main, delay_override: .None }
+
+    let c_missing: Vec<str> = ["--countdown"]
+    assert parse_cli(c_missing) == CliAction.Capture { trigger: .Main, delay_override: .None }
+}
+
+test "parse_cli version help and open file" {
+    let v1: Vec<str> = ["--version"]
+    assert parse_cli(v1) == CliAction.Version
+
+    let v2: Vec<str> = ["-v"]
+    assert parse_cli(v2) == CliAction.Version
+
+    let h1: Vec<str> = ["--help"]
+    assert parse_cli(h1) == CliAction.Help
+
+    let h2: Vec<str> = ["-h"]
+    assert parse_cli(h2) == CliAction.Help
+
+    let bare: Vec<str> = ["/tmp/shot.png"]
+    assert parse_cli(bare) == CliAction.OpenFile { path: "/tmp/shot.png" }
+
+    let dash_path: Vec<str> = ["--", "-weird-name.png"]
+    assert parse_cli(dash_path) == CliAction.OpenFile { path: "-weird-name.png" }
+
+    let dash_help: Vec<str> = ["--", "--help"]
+    assert parse_cli(dash_help) == CliAction.OpenFile { path: "--help" }
+}
+
+test "parse_settings defaults and round-trip" {
+    let defaults = Settings {}
+    assert defaults.snap
+    assert defaults.magnifier
+    assert !defaults.cursor
+    assert !defaults.icon_only
+    assert !defaults.sound
+    assert !defaults.notifications
+    assert defaults.quality == 92u32
+    assert defaults.quick_copy == .Off
+    assert defaults.quick_save == .Off
+    assert defaults.delay == 0u32
+    assert defaults.ask_save
+    assert defaults.folder is .None
+    assert defaults.after_cmd is .None
+    assert defaults.r#region is .None
+
+    let formatted = format_settings(defaults)
+    let reparsed = parse_settings(formatted)
+    assert reparsed == defaults
+}
+
+test "parse_settings full custom round-trip with spaces and region" {
+    let custom = Settings {
+        snap: false
+        magnifier: false
+        cursor: true
+        icon_only: true
+        sound: true
+        notifications: true
+        quality: 80u32
+        quick_copy: .Main
+        quick_save: .Own
+        delay: 4u32
+        ask_save: false
+        folder: .Some("~/Mis Capturas/Enquadre")
+        after_cmd: .Some("notify-send \"Guardado\" \"$1\"")
+        r#region: .Some(SavedRegion { monitor: "DP-1", x: -120, y: 40, w: 800, h: 600 })
+    }
+    let text = format_settings(custom)
+    let parsed = parse_settings(text)
+    assert parsed == custom
+
+    let cloned = parsed.r#region.clone()
+    assert cloned == custom.r#region
+}
+
+test "parse_settings unknown keys comments clamping and invalid values" {
+    let raw = """
+        # Enquadre user config
+        unknown-flag on
+        future_key some value with spaces
+        snap off
+        magnifier invalid
+        cursor on
+        quality 250
+        delay 99
+        quick-copy own
+        quick-save bogus
+        ask-save off
+        folder   /var/tmp/my shots  
+        after    wl-copy < "$1"
+        """
+    let s = parse_settings(raw)
+    assert !s.snap
+    assert s.magnifier
+    assert s.cursor
+    assert s.quality == 100u32
+    assert s.delay == 10u32
+    assert s.quick_copy == .Own
+    assert s.quick_save == .Off
+    assert !s.ask_save
+    assert s.folder == .Some("/var/tmp/my shots")
+    assert s.after_cmd == .Some("wl-copy < \"$1\"")
+
+    let s_zero_q = parse_settings("quality 0\n")
+    assert s_zero_q.quality == 1u32
+}
+
+test "parse_settings region parsing edge cases" {
+    let ok = parse_settings("region HDMI-A-1 10 -20 1920 1080\n")
+    assert ok.r#region == .Some(SavedRegion {
+        monitor: "HDMI-A-1"
+        x: 10
+        y: -20
+        w: 1920
+        h: 1080
+    })
+
+    let spaced = parse_settings("region Built-in Display 0 0 640 480\n")
+    assert spaced.r#region == .Some(SavedRegion {
+        monitor: "Built-in Display"
+        x: 0
+        y: 0
+        w: 640
+        h: 480
+    })
+
+    let too_few = parse_settings("region DP-1 10 20 300\n")
+    assert too_few.r#region is .None
+
+    let bad_num = parse_settings("region DP-1 10 xx 300 200\n")
+    assert bad_num.r#region is .None
+
+    let zero_dim = parse_settings("region DP-1 10 20 0 200\n")
+    assert zero_dim.r#region is .None
+
+    let trailing = parse_settings("region DP-1 10 20 300 200 extra\n")
+    assert trailing.r#region is .None
+}
+
+test "quick actions matrix" {
+    let s_off = Settings { quick_copy: .Off, quick_save: .Off }
+    assert !should_quick_copy(s_off, .Main)
+    assert !should_quick_copy(s_off, .Copy)
+    assert !should_quick_copy(s_off, .Save)
+    assert !should_quick_save(s_off, .Main)
+    assert !should_quick_save(s_off, .Copy)
+    assert !should_quick_save(s_off, .Save)
+
+    let s_main = Settings { quick_copy: .Main, quick_save: .Main }
+    assert should_quick_copy(s_main, .Main)
+    assert !should_quick_copy(s_main, .Copy)
+    assert !should_quick_copy(s_main, .Save)
+    assert should_quick_save(s_main, .Main)
+    assert !should_quick_save(s_main, .Copy)
+    assert !should_quick_save(s_main, .Save)
+
+    let s_own = Settings { quick_copy: .Own, quick_save: .Own }
+    assert !should_quick_copy(s_own, .Main)
+    assert should_quick_copy(s_own, .Copy)
+    assert !should_quick_copy(s_own, .Save)
+    assert !should_quick_save(s_own, .Main)
+    assert !should_quick_save(s_own, .Copy)
+    assert should_quick_save(s_own, .Save)
+}
+
+test "config_dir config_path and resolve_save_folder tilde expansion" {
+    let env = env_from([("HOME", "/home/user")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert config_dir() == "/home/user/.config/Enquadre"
+        assert config_path() == "/home/user/.config/Enquadre/settings.txt"
+
+        let def_s = Settings {}
+        assert resolve_save_folder(def_s) == "/home/user/Imágenes/Capturas"
+
+        let tilde_s = Settings { folder: .Some("~/Pictures/Shots") }
+        assert resolve_save_folder(tilde_s) == "/home/user/Pictures/Shots"
+
+        let tilde_only = Settings { folder: .Some("~") }
+        assert resolve_save_folder(tilde_only) == "/home/user"
+
+        let tilde_slash = Settings { folder: .Some("~/") }
+        assert resolve_save_folder(tilde_slash) == "/home/user"
+
+        let abs_s = Settings { folder: .Some("/mnt/captures") }
+        assert resolve_save_folder(abs_s) == "/mnt/captures"
+    }
+
+    let env_override = env_from([
+        ("HOME", "/home/user")
+        ("ENQUADRE_SETTINGS_DIR", "/tmp/custom-enquadre")
+    ])?
+    provide { std.sys.Env.Fixed(move env_override) } {
+        assert config_dir() == "/tmp/custom-enquadre"
+        assert config_path() == "/tmp/custom-enquadre/settings.txt"
+    }
+
+    let env_empty_override = env_from([
+        ("HOME", "/home/user")
+        ("ENQUADRE_SETTINGS_DIR", "")
+    ])?
+    provide { std.sys.Env.Fixed(move env_empty_override) } {
+        assert config_dir() == "/home/user/.config/Enquadre"
+    }
+
+    provide { std.sys.Env.Empty } {
+        assert config_dir() == ".config/Enquadre"
+        assert resolve_save_folder(Settings {}) == "Imágenes/Capturas"
+        assert resolve_save_folder(Settings { folder: .Some("~/Shots") }) == "~/Shots"
+    }
+}
+
+test "parse_settings CRLF and empty folder or after" {
+    let raw = "snap off\r\nfolder   \r\nafter\r\nquality 50\r\n"
+    let s = parse_settings(raw)
+    assert !s.snap
+    assert s.quality == 50u32
+    assert s.folder is .None
+    assert s.after_cmd is .None
+}
+
+test "load_settings and save_settings with MemFs" {
+    let env = env_from([("HOME", "/home/alice")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let missing = load_settings()
+        assert missing == Settings {}
+
+        let want = Settings {
+            snap: false
+            sound: true
+            quality: 85u32
+            quick_copy: .Own
+            delay: 2u32
+            folder: .Some("~/Capturas")
+            after_cmd: .Some("echo $1")
+            r#region: .Some(SavedRegion { monitor: "eDP-1", x: 12, y: 34, w: 500, h: 400 })
+        }
+        save_settings(want)
+        assert std.sys.Fs.exists("/home/alice/.config/Enquadre/settings.txt")?
+
+        let loaded = load_settings()
+        assert loaded == want
+    }
+}
+
+test "load_settings handles invalid UTF-8 file gracefully" {
+    let env = env_from([("HOME", "/home/bob")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/bob/.config/Enquadre")?
+        let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8]
+        std.sys.Fs.write("/home/bob/.config/Enquadre/settings.txt", bad_bytes)?
+        let loaded = load_settings()
+        assert loaded == Settings {}
+    }
+}

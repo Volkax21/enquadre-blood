@@ -1,0 +1,484 @@
+namespace enquadre.capture_ui
+
+priv fn test_monitor(w: i32, h: i32, scale: f64) -> enquadre.wayland_io.MonitorInfo {
+    enquadre.wayland_io.MonitorInfo {
+        name: "DP-1"
+        id: 0
+        x: 0
+        y: 0
+        width: w
+        height: h
+        scale: scale
+        focused: true
+        active_workspace_id: 1
+    }
+}
+
+priv fn test_image(w: u32, h: u32) -> image.Image {
+    let img = enquadre.raster.new_image(w, h, enquadre.raster.Rgba.rgb(20, 30, 40))
+    // Distinctive colored patch at (100, 80) for pixel sampling, magnifier, and PickHex tests.
+    enquadre.raster.fill_rect_blend(
+        mut img,
+        enquadre.raster.RectI { x: 100, y: 80, w: 20, h: 20 },
+        enquadre.raster.Rgba.rgb(0xE0, 0x5A, 0x2B),
+    )
+    img
+}
+
+priv fn sample_windows() -> Vec<enquadre.wayland_io.WindowRect> {
+    let out: Vec<enquadre.wayland_io.WindowRect> = []
+    out.push(enquadre.wayland_io.WindowRect { x: 40, y: 50, w: 400, h: 300, title: "Editor" })
+    out.push(enquadre.wayland_io.WindowRect { x: 120, y: 100, w: 120, h: 80, title: "Dialog" })
+    out
+}
+
+priv fn key_ev(key: i32, mods: i32) -> enquadre.wl_window.WlEvent {
+    let cp = if key >= 32 && key < 127 { key.to_u32() } else { 0u32 }
+    enquadre.wl_window.WlEvent.KeyDown { key, cp, mods }
+}
+
+test "compute_logical_size and HiDPI coordinate mapping" {
+    let img = test_image(1600, 1000)
+    let mon_2x = test_monitor(1600, 1000, 2.0)
+    let (lw, lh) = compute_logical_size(mon_2x, img)
+    assert lw == 800u32
+    assert lh == 500u32
+
+    // Non-positive scale falls back to 1.0
+    let mon_bad = test_monitor(1600, 1000, 0.0)
+    let (lw2, lh2) = compute_logical_size(mon_bad, img)
+    assert lw2 == 1600u32
+    assert lh2 == 1000u32
+
+    // Zero monitor dimensions fall back to screenshot dimensions
+    let mon_zero = test_monitor(0, 0, 2.0)
+    let (lw3, lh3) = compute_logical_size(mon_zero, img)
+    assert lw3 == 1600u32
+    assert lh3 == 1000u32
+
+    let (px, py) = logical_to_pixel_point(50, 40, 800, 500, 1600, 1000)
+    assert px == 100
+    assert py == 80
+
+    let (ex, ey) = logical_to_pixel_edge(50, 40, 800, 500, 1600, 1000)
+    assert ex == 100
+    assert ey == 80
+
+    let r_win = pixel_rect_to_window(enquadre.raster.RectI { x: 100, y: 80, w: 200, h: 100 }, 800, 500, 1600, 1000)
+    assert r_win == enquadre.raster.RectI { x: 50, y: 40, w: 100, h: 50 }
+
+    // Tiny 1x1 pixel rect on 2x HiDPI still produces non-empty 1x1 window rect
+    let r_tiny = pixel_rect_to_window(enquadre.raster.RectI { x: 100, y: 80, w: 1, h: 1 }, 800, 500, 1600, 1000)
+    assert r_tiny.w >= 1 && r_tiny.h >= 1
+
+    // Snap windows projected from 2x logical coords to screenshot pixels
+    let wins = sample_windows()
+    let projected = convert_snap_windows(wins.view_of(), 800, 500, 1600, 1000)
+    assert projected.len() == 2u64
+    assert projected[0] == enquadre.raster.RectI { x: 80, y: 100, w: 800, h: 600 }
+    assert projected[1] == enquadre.raster.RectI { x: 240, y: 200, w: 240, h: 160 }
+}
+
+test "window snapping hovers smallest matching window and click selects it or full monitor" {
+    let img = test_image(800, 600)
+    let mon = test_monitor(800, 600, 1.0)
+    let wins = sample_windows()
+    let cfg = enquadre.settings.Settings { snap: true, magnifier: true }
+    let s = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+
+    // Hover inside nested Dialog (120..240, 100..180) picks smaller Dialog over Editor and sel_mode = 2
+    let done1 = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 150, y: 120 }, img)
+    assert !done1
+    assert s.hovered_snap == .Some(enquadre.raster.RectI { x: 120, y: 100, w: 120, h: 80 })
+    let (sx, sy, sw, sh, mode) = compute_present_sel(s)
+    assert sx == 120 && sy == 100 && sw == 120 && sh == 80 && mode == 2
+
+    // Hover inside Editor outside Dialog picks Editor
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 60, y: 70 }, img)
+    assert s.hovered_snap == .Some(enquadre.raster.RectI { x: 40, y: 50, w: 400, h: 300 })
+
+    // Click with < 4px movement locks Editor rect and switches to sel_mode = 1
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: 60, y: 70, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 62, y: 71 }, img)
+    let done2 = step_event(mut s, enquadre.wl_window.WlEvent.MouseUp { x: 62, y: 71, button: 1, mods: 0 }, img)
+    assert !done2
+    assert s.selection_locked
+    assert s.selection == .Some(enquadre.raster.RectI { x: 40, y: 50, w: 400, h: 300 })
+    let (_sx2, _sy2, _sw2, _sh2, mode2) = compute_present_sel(s)
+    assert mode2 == 1
+
+    // Clicking outside any window (and outside the floating bar) selects full monitor
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: 700, y: 500, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseUp { x: 701, y: 501, button: 1, mods: 0 }, img)
+    assert s.selection_locked
+    assert s.selection == .Some(enquadre.raster.RectI { x: 0, y: 0, w: 800, h: 600 })
+}
+
+test "dragging draws normalized custom region, locks on release, and outside click starts fresh drag" {
+    let img = test_image(800, 600)
+    let mon = test_monitor(800, 600, 1.0)
+    let wins: Vec<enquadre.wayland_io.WindowRect> = []
+    let cfg = enquadre.settings.Settings { snap: false, magnifier: true }
+    let s = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+
+    // Reverse drag from (300, 250) to (100, 120)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: 300, y: 250, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 100, y: 120 }, img)
+    assert s.dragging
+    assert s.drag_moved
+    assert s.selection == .Some(enquadre.raster.RectI { x: 100, y: 120, w: 200, h: 130 })
+
+    let done = step_event(mut s, enquadre.wl_window.WlEvent.MouseUp { x: 100, y: 120, button: 1, mods: 0 }, img)
+    assert !done
+    assert !s.dragging
+    assert s.selection_locked
+    assert bar_is_visible(s)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 100, y: 120, w: 200, h: 130 })
+
+    // Clicking outside locked selection starts a fresh drag
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: 500, y: 400, button: 1, mods: 0 }, img)
+    assert s.dragging
+    assert !s.selection_locked
+    assert s.selection.is_none()
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 620, y: 480 }, img)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseUp { x: 620, y: 480, button: 1, mods: 0 }, img)
+    assert s.selection_locked
+    assert s.selection == .Some(enquadre.raster.RectI { x: 500, y: 400, w: 120, h: 80 })
+
+    // Right click anywhere cancels immediately
+    let done_rc = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: 520, y: 420, button: 2, mods: 0 }, img)
+    assert done_rc
+    assert state_into_result(s).outcome == CaptureOutcome.Cancelled
+}
+
+test "quick_copy, quick_save, and combined quick CopyAndSave finish immediately on release" {
+    let img = test_image(800, 600)
+    let mon = test_monitor(800, 600, 1.0)
+    let wins: Vec<enquadre.wayland_io.WindowRect> = []
+    let expected = enquadre.raster.RectI { x: 20, y: 30, w: 180, h: 120 }
+
+    // Quick copy on .Copy trigger
+    let cfg_copy = enquadre.settings.Settings { quick_copy: .Own, quick_save: .Off }
+    let s1 = new_capture_state(img, mon, wins.view_of(), cfg_copy, .Copy)
+    let _ = step_event(mut s1, enquadre.wl_window.WlEvent.MouseDown { x: 20, y: 30, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s1, enquadre.wl_window.WlEvent.MouseMove { x: 200, y: 150 }, img)
+    let done1 = step_event(mut s1, enquadre.wl_window.WlEvent.MouseUp { x: 200, y: 150, button: 1, mods: 0 }, img)
+    assert done1
+    assert !bar_is_visible(s1)
+    let r1 = state_into_result(s1)
+    assert r1.outcome == CaptureOutcome.Copy { rect: expected }
+    assert r1.last_rect == .Some(expected)
+
+    // Quick save on .Save trigger
+    let cfg_save = enquadre.settings.Settings { quick_copy: .Off, quick_save: .Own }
+    let s2 = new_capture_state(img, mon, wins.view_of(), cfg_save, .Save)
+    let _ = step_event(mut s2, enquadre.wl_window.WlEvent.MouseDown { x: 20, y: 30, button: 1, mods: 0 }, img)
+    let done2 = step_event(mut s2, enquadre.wl_window.WlEvent.MouseUp { x: 200, y: 150, button: 1, mods: 0 }, img)
+    assert done2
+    assert state_into_result(s2).outcome == CaptureOutcome.Save { rect: expected }
+
+    // Both quick_copy and quick_save on .Main trigger -> CopyAndSave
+    let cfg_both = enquadre.settings.Settings { quick_copy: .Main, quick_save: .Main }
+    let s3 = new_capture_state(img, mon, wins.view_of(), cfg_both, .Main)
+    let _ = step_event(mut s3, enquadre.wl_window.WlEvent.MouseDown { x: 20, y: 30, button: 1, mods: 0 }, img)
+    let done3 = step_event(mut s3, enquadre.wl_window.WlEvent.MouseUp { x: 200, y: 150, button: 1, mods: 0 }, img)
+    assert done3
+    assert state_into_result(s3).outcome == CaptureOutcome.CopyAndSave { rect: expected }
+}
+
+test "keyboard shortcuts: Esc, Enter, Ctrl+C, Ctrl+S, E, R, W, M, C, and Close" {
+    let img = test_image(800, 600)
+    let mon = test_monitor(800, 600, 1.0)
+    let wins = sample_windows()
+    let cfg = enquadre.settings.Settings {
+        snap: true
+        magnifier: true
+        r#region: .Some(enquadre.settings.SavedRegion { monitor: "DP-1", x: 750, y: 550, w: 200, h: 200 })
+    }
+    let clamped = enquadre.raster.RectI { x: 750, y: 550, w: 50, h: 50 }
+
+    // Enter without selection does nothing; R restores clamped saved region
+    let s_r = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    assert !step_event(mut s_r, key_ev(enquadre.wl_window.KEY_ENTER, 0), img)
+    assert !step_event(mut s_r, key_ev(114, 0), img)
+    assert s_r.selection_locked
+    assert s_r.selection == .Some(clamped)
+
+    // Enter confirms Copy
+    assert step_event(mut s_r, key_ev(enquadre.wl_window.KEY_ENTER, 0), img)
+    assert state_into_result(s_r).outcome == CaptureOutcome.Copy { rect: clamped }
+
+    // Ctrl+C confirms Copy
+    let s_cc = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_cc, key_ev(114, 0), img)
+    assert step_event(mut s_cc, key_ev(99, enquadre.wl_window.MOD_CTRL), img)
+    assert state_into_result(s_cc).outcome == CaptureOutcome.Copy { rect: clamped }
+
+    // Ctrl+S confirms Save
+    let s_cs = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_cs, key_ev(114, 0), img)
+    assert step_event(mut s_cs, key_ev(115, enquadre.wl_window.MOD_CTRL), img)
+    assert state_into_result(s_cs).outcome == CaptureOutcome.Save { rect: clamped }
+
+    // E confirms Edit (Alt+E ignored)
+    let s_e = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_e, key_ev(114, 0), img)
+    assert !step_event(mut s_e, key_ev(101, enquadre.wl_window.MOD_ALT), img)
+    assert step_event(mut s_e, key_ev(101, 0), img)
+    assert state_into_result(s_e).outcome == CaptureOutcome.Edit { rect: clamped }
+
+    // W and M toggle snap and magnifier; Escape cancels and preserves toggles
+    let s_wm = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_wm, enquadre.wl_window.WlEvent.MouseMove { x: 60, y: 70 }, img)
+    assert s_wm.hovered_snap.is_some()
+    assert !step_event(mut s_wm, key_ev(119, 0), img)
+    assert !s_wm.snap
+    assert s_wm.hovered_snap.is_none()
+    assert !step_event(mut s_wm, key_ev(109, 0), img)
+    assert !s_wm.magnifier
+    assert step_event(mut s_wm, key_ev(enquadre.wl_window.KEY_ESC, 0), img)
+    let res_wm = state_into_result(s_wm)
+    assert res_wm.outcome == CaptureOutcome.Cancelled
+    assert !res_wm.updated_snap
+    assert !res_wm.updated_magnifier
+    assert res_wm.last_rect.is_none()
+
+    // C (no Ctrl) picks hovered pixel color and exits with PickHex
+    let s_pick = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_pick, enquadre.wl_window.WlEvent.MouseMove { x: 105, y: 85 }, img)
+    assert s_pick.hovered_hex == "#E05A2B"
+    assert step_event(mut s_pick, key_ev(99, 0), img)
+    let res_pick = state_into_result(s_pick)
+    assert res_pick.outcome == CaptureOutcome.PickHex { color: enquadre.raster.Rgba.rgb(0xE0, 0x5A, 0x2B) }
+    assert res_pick.last_rect.is_none()
+
+    // WlEvent.Close cancels cleanly
+    let s_close = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    assert step_event(mut s_close, enquadre.wl_window.WlEvent.Close, img)
+    assert state_into_result(s_close).outcome == CaptureOutcome.Cancelled
+}
+
+test "arrow keys nudge 1px/10px and Shift+Arrow resize 1px/10px with boundary clamping" {
+    let img = test_image(400, 300)
+    let mon = test_monitor(400, 300, 1.0)
+    let wins: Vec<enquadre.wayland_io.WindowRect> = []
+    let cfg = enquadre.settings.Settings {
+        r#region: .Some(enquadre.settings.SavedRegion { monitor: "DP-1", x: 50, y: 40, w: 100, h: 80 })
+    }
+    let s = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+
+    // Ignored before selection is locked
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_RIGHT, 0), img)
+    assert s.selection.is_none()
+
+    let _ = step_event(mut s, key_ev(114, 0), img)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 50, y: 40, w: 100, h: 80 })
+
+    // 1px nudge right & down
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_RIGHT, 0), img)
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_DOWN, 0), img)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 51, y: 41, w: 100, h: 80 })
+
+    // 10px nudge via Ctrl
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_LEFT, enquadre.wl_window.MOD_CTRL), img)
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_UP, enquadre.wl_window.MOD_CTRL), img)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 41, y: 31, w: 100, h: 80 })
+
+    // Shift+Arrow resizes by 1px
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_RIGHT, enquadre.wl_window.MOD_SHIFT), img)
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_UP, enquadre.wl_window.MOD_SHIFT), img)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 41, y: 31, w: 101, h: 79 })
+
+    // Ctrl+Shift+Arrow resizes by 10px
+    let cs = enquadre.wl_window.MOD_CTRL | enquadre.wl_window.MOD_SHIFT
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_DOWN, cs), img)
+    let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_LEFT, cs), img)
+    assert s.selection == .Some(enquadre.raster.RectI { x: 41, y: 31, w: 91, h: 89 })
+
+    // Boundary clamping preserves size on nudge and keeps min 1px on resize
+    for _ in 0..10 {
+        let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_LEFT, enquadre.wl_window.MOD_CTRL), img)
+    }
+    assert s.selection == .Some(enquadre.raster.RectI { x: 0, y: 31, w: 91, h: 89 })
+    for _ in 0..15 {
+        let _ = step_event(mut s, key_ev(enquadre.wl_window.KEY_LEFT, cs), img)
+    }
+    assert s.selection == .Some(enquadre.raster.RectI { x: 0, y: 31, w: 1, h: 89 })
+}
+
+test "action bar and magnifier positioning flip away from screen edges" {
+    // Action bar centered below selection
+    let (bx1, by1) = compute_action_bar_pos(enquadre.raster.RectI { x: 200, y: 100, w: 200, h: 150 }, 1000, 700, 340, 38)
+    assert bx1 == 130
+    assert by1 == 260
+
+    // Action bar flips above when selection is near bottom edge
+    let (_bx2, by2) = compute_action_bar_pos(enquadre.raster.RectI { x: 200, y: 540, w: 200, h: 140 }, 1000, 700, 340, 38)
+    assert by2 == 492
+
+    // Action bar clamps horizontally near left and right edges
+    let (bx_left, _) = compute_action_bar_pos(enquadre.raster.RectI { x: 0, y: 100, w: 50, h: 50 }, 1000, 700, 340, 38)
+    assert bx_left == 10
+    let (bx_right, _) = compute_action_bar_pos(enquadre.raster.RectI { x: 960, y: 100, w: 40, h: 50 }, 1000, 700, 340, 38)
+    assert bx_right == 650
+
+    // Full-screen selection puts bar inside bottom margin
+    let (_bx_full, by_full) = compute_action_bar_pos(enquadre.raster.RectI { x: 0, y: 0, w: 1000, h: 700 }, 1000, 700, 340, 38)
+    assert by_full == 652
+
+    // Magnifier offsets +22,+22 normally, flips left+up near bottom-right corner
+    let (mx1, my1) = compute_magnifier_pos(100, 100, 1000, 700, MAG_CARD_W, MAG_CARD_H)
+    assert mx1 == 122
+    assert my1 == 122
+    let (mx2, my2) = compute_magnifier_pos(950, 650, 1000, 700, MAG_CARD_W, MAG_CARD_H)
+    assert mx2 == 950 - 22 - MAG_CARD_W
+    assert my2 == 650 - 22 - MAG_CARD_H
+    assert mx2 >= 10 && my2 >= 10
+}
+
+test "action bar hit-testing, cursor switching, magnifier suppression, and button clicks" {
+    let img = test_image(800, 600)
+    let mon = test_monitor(800, 600, 1.0)
+    let wins: Vec<enquadre.wayland_io.WindowRect> = []
+    let cfg = enquadre.settings.Settings {
+        snap: false
+        magnifier: true
+        r#region: .Some(enquadre.settings.SavedRegion { monitor: "DP-1", x: 100, y: 100, w: 200, h: 150 })
+    }
+    let expected = enquadre.raster.RectI { x: 100, y: 100, w: 200, h: 150 }
+
+    let outcomes: [CaptureOutcome; 4] = [
+        CaptureOutcome.Copy { rect: expected },
+        CaptureOutcome.Save { rect: expected },
+        CaptureOutcome.Edit { rect: expected },
+        CaptureOutcome.Cancelled,
+    ]
+
+    for i in 0u64..4u64 {
+        let s = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+        let _ = step_event(mut s, key_ev(114, 0), img)
+        assert bar_is_visible(s)
+        assert s.bar_layout.rect.h == BAR_H
+
+        // Outside bar: crosshair cursor and magnifier visible
+        let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 50, y: 50 }, img)
+        assert !s.hovering_bar
+        assert s.hovered_btn == -1
+        assert desired_cursor_kind(s) == enquadre.wl_window.CURSOR_CROSSHAIR
+        assert magnifier_is_visible(s)
+
+        // Hover center of button i: pointer cursor, hovered_btn == i, magnifier suppressed
+        let cx = s.bar_layout.rect.x + s.bar_layout.btn_x[i] + s.bar_layout.btn_w[i] / 2
+        let cy = s.bar_layout.rect.y + BAR_BTN_Y + BAR_BTN_H / 2
+        assert hit_test_bar_button(s.bar_layout, cx, cy) == i.to_i32()
+
+        let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: cx, y: cy }, img)
+        assert s.hovering_bar
+        assert s.hovered_btn == i.to_i32()
+        assert desired_cursor_kind(s) == enquadre.wl_window.CURSOR_POINTER
+        assert !magnifier_is_visible(s)
+
+        // Click button i -> fires expected outcome
+        let d_down = step_event(mut s, enquadre.wl_window.WlEvent.MouseDown { x: cx, y: cy, button: 1, mods: 0 }, img)
+        assert !d_down
+        assert s.bar_mouse_down
+        assert !s.dragging
+        let d_up = step_event(mut s, enquadre.wl_window.WlEvent.MouseUp { x: cx, y: cy, button: 1, mods: 0 }, img)
+        assert d_up
+        assert state_into_result(s).outcome == outcomes[i]
+    }
+
+    // Clicking on the dims badge inside the bar does NOT clear selection or start a drag
+    let s_pad = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s_pad, key_ev(114, 0), img)
+    let badge_x = s_pad.bar_layout.rect.x + s_pad.bar_layout.dims_x + 10
+    let badge_y = s_pad.bar_layout.rect.y + BAR_H / 2
+    assert hit_test_bar_button(s_pad.bar_layout, badge_x, badge_y) == -1
+    let _ = step_event(mut s_pad, enquadre.wl_window.WlEvent.MouseDown { x: badge_x, y: badge_y, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s_pad, enquadre.wl_window.WlEvent.MouseUp { x: badge_x, y: badge_y, button: 1, mods: 0 }, img)
+    assert s_pad.selection_locked
+    assert s_pad.selection == .Some(expected)
+    assert s_pad.outcome.is_none()
+
+    // Pressing button 0 and dragging off before release cancels the click without firing Copy
+    let b0x = s_pad.bar_layout.rect.x + s_pad.bar_layout.btn_x[0] + s_pad.bar_layout.btn_w[0] / 2
+    let b0y = s_pad.bar_layout.rect.y + BAR_BTN_Y + BAR_BTN_H / 2
+    let _ = step_event(mut s_pad, enquadre.wl_window.WlEvent.MouseDown { x: b0x, y: b0y, button: 1, mods: 0 }, img)
+    let _ = step_event(mut s_pad, enquadre.wl_window.WlEvent.MouseUp { x: 10, y: 10, button: 1, mods: 0 }, img)
+    assert s_pad.outcome.is_none()
+    assert s_pad.selection_locked
+}
+
+test "apply_resize updates window dims, reprojects snap rects and bar layout, and clamps cursor" {
+    let img = test_image(1600, 1000)
+    let mon = test_monitor(1600, 1000, 1.0)
+    let wins = sample_windows()
+    let cfg = enquadre.settings.Settings {
+        snap: true
+        magnifier: true
+        r#region: .Some(enquadre.settings.SavedRegion { monitor: "DP-1", x: 200, y: 160, w: 400, h: 200 })
+    }
+    let s = new_capture_state(img, mon, wins.view_of(), cfg, .Main)
+    let _ = step_event(mut s, enquadre.wl_window.WlEvent.MouseMove { x: 1500, y: 950 }, img)
+    let _ = step_event(mut s, key_ev(114, 0), img)
+    s.dirty = false
+
+    apply_resize(mut s, 800, 500, wins.view_of())
+    assert s.win_w == 800 && s.win_h == 500
+    assert s.dirty
+    assert s.cursor_lx == 799 && s.cursor_ly == 499
+    assert s.snap_rects[0] == enquadre.raster.RectI { x: 80, y: 100, w: 800, h: 600 }
+    assert s.bar_layout.rect.x + s.bar_layout.rect.w <= 800
+    assert s.bar_layout.rect.y + s.bar_layout.rect.h <= 500
+}
+
+test "build_magnifier_card and build_action_bar_card render expected RGBA geometry and text" {
+    provide { enquadre.wl_window.WlHost } {
+        let img = test_image(400, 300)
+        let color = enquadre.raster.sample_pixel(img, 105, 85)
+        let hex = enquadre.raster.rgba_to_hex(color)
+        assert hex == "#E05A2B"
+
+        let mag = build_magnifier_card(img, 105, 85, color, hex)
+        assert mag.w == 168u32
+        assert mag.h == 198u32
+        // Outer corner outside radius-8 rounded rect is transparent
+        assert enquadre.raster.sample_pixel(mag, 0, 0).a == 0u8
+        // Center of 150x150 zoomed grid shows the hovered orange pixel
+        let center_grid = enquadre.raster.sample_pixel(mag, MAG_PAD_X + 75, MAG_PAD_Y + 75)
+        assert center_grid.r == 0xE0u8 && center_grid.g == 0x5Au8 && center_grid.b == 0x2Bu8
+        // Swatch interior shows hovered pixel color
+        let swatch_px = enquadre.raster.sample_pixel(mag, MAG_PAD_X + 8, MAG_SWATCH_Y + 8)
+        assert swatch_px.r == 0xE0u8 && swatch_px.g == 0x5Au8 && swatch_px.b == 0x2Bu8
+        // Bottom text area has bright anti-aliased glyph pixels
+        let text_lit = 0u32
+        for py in MAG_HEX_Y..(MAG_CARD_H - 4) {
+            for px in MAG_TEXT_X..(MAG_CARD_W - 8) {
+                let p = enquadre.raster.sample_pixel(mag, px, py)
+                if p.r > 120u8 {
+                    text_lit += 1u32
+                }
+            }
+        }
+        assert text_lit > 30u32
+
+        // Action bar card renders pill, buttons, hover states, and FreeType labels
+        let sel_win = enquadre.raster.RectI { x: 100, y: 100, w: 200, h: 120 }
+        let layout = compute_bar_layout(sel_win, 800, 600, 56, [44, 52, 40, 58])
+        let bar_idle = build_action_bar_card(200, 120, layout, -1)
+        assert bar_idle.w == layout.rect.w.to_u32()
+        assert bar_idle.h == 38u32
+        assert enquadre.raster.sample_pixel(bar_idle, 0, 0).a == 0u8
+
+        // Primary Copy button has bright neutral fill (#E5E7EB) when idle
+        let copy_bg = enquadre.raster.sample_pixel(bar_idle, layout.btn_x[0] + 4, BAR_BTN_Y + 4)
+        assert copy_bg.r == 0xE5u8 && copy_bg.g == 0xE7u8 && copy_bg.b == 0xEBu8
+
+        // Hovering button 1 (Guardar) highlights its background to #2B303B
+        let bar_hover = build_action_bar_card(200, 120, layout, 1)
+        let save_bg_idle = enquadre.raster.sample_pixel(bar_idle, layout.btn_x[1] + 4, BAR_BTN_Y + 4)
+        let save_bg_hover = enquadre.raster.sample_pixel(bar_hover, layout.btn_x[1] + 4, BAR_BTN_Y + 4)
+        assert save_bg_idle.r == 0x21u8
+        assert save_bg_hover.r == 0x2Bu8 && save_bg_hover.g == 0x30u8 && save_bg_hover.b == 0x3Bu8
+    }
+}

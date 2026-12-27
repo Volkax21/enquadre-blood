@@ -1,0 +1,36 @@
+Package {
+    name: "enquadre"
+    entry: "enquadre.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["enquadre_*"]
+        linux: Link {
+            c_sources: [
+                "c/enquadre_screencopy.c",
+                "c/wlr-screencopy-unstable-v1-protocol.c",
+                "c/xdg-output-unstable-v1-protocol.c",
+                "c/enquadre_wl.c",
+                "c/xdg-shell-protocol.c",
+                "c/xdg-decoration-unstable-v1-protocol.c",
+                "c/wlr-layer-shell-unstable-v1-protocol.c",
+            ]
+            include_dirs: ["c"]
+            c_flags: [
+                "-O3",
+                "-I/usr/include/freetype2",
+                "-Dxdg_wm_base_interface=enquadre_xdg_wm_base_interface",
+                "-Dxdg_positioner_interface=enquadre_xdg_positioner_interface",
+                "-Dxdg_surface_interface=enquadre_xdg_surface_interface",
+                "-Dxdg_toplevel_interface=enquadre_xdg_toplevel_interface",
+                "-Dxdg_popup_interface=enquadre_xdg_popup_interface",
+                "-Dzxdg_decoration_manager_v1_interface=enquadre_zxdg_decoration_manager_v1_interface",
+                "-Dzxdg_toplevel_decoration_v1_interface=enquadre_zxdg_toplevel_decoration_v1_interface",
+                "-Dzwlr_layer_shell_v1_interface=enquadre_zwlr_layer_shell_v1_interface",
+                "-Dzwlr_layer_surface_v1_interface=enquadre_zwlr_layer_surface_v1_interface",
+            ]
+            libs: ["wayland-client", "wayland-cursor", "xkbcommon", "freetype", "fontconfig", "m"]
+        }
+    } }
+}

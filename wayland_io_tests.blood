@@ -1,0 +1,355 @@
+namespace enquadre.wayland_io
+
+test "shell_quote handles plain, empty, spaces, quotes, and metacharacters" {
+    assert shell_quote("") == "''"
+    assert shell_quote("/tmp/shot.png") == "'/tmp/shot.png'"
+    assert shell_quote("/tmp/Enquadre 2026-12-26 12.00.00.png") == "'/tmp/Enquadre 2026-12-26 12.00.00.png'"
+    assert shell_quote("it's.png") == "'it'\\''s.png'"
+    assert shell_quote("'") == "''\\'''"
+    assert shell_quote("a'b'c") == "'a'\\''b'\\''c'"
+    assert shell_quote("$$HOME/`cmd`;echo \"hi\" | cat\\n") == "'$$HOME/`cmd`;echo \"hi\" | cat\\n'"
+    assert shell_quote("line1\nline2") == "'line1\nline2'"
+}
+
+test "parse_monitors_json parses realistic hyprctl monitors -j array" {
+    let fixture = """
+    [
+        {
+            "id": 0,
+            "name": "DP-1",
+            "description": "ASUSTek VG249QL3A",
+            "width": 1920,
+            "height": 1080,
+            "refreshRate": 179.98,
+            "x": -1920,
+            "y": 0,
+            "activeWorkspace": {
+                "address": "1",
+                "id": 1,
+                "type": "normal",
+                "name": "1"
+            },
+            "specialWorkspace": { "id": 0, "name": "" },
+            "reserved": [0, 42, 0, 0],
+            "scale": 1,
+            "transform": 0,
+            "focused": false,
+            "dpmsStatus": true,
+            "availableModes": ["1920x1080@180.00Hz"]
+        },
+        {
+            "id": 1,
+            "name": "HDMI-A-1",
+            "width": 3840,
+            "height": 2160,
+            "x": 0,
+            "y": -200,
+            "activeWorkspace": {
+                "id": 4,
+                "name": "4"
+            },
+            "scale": 1.5,
+            "focused": true,
+            "extraNested": { "a": [1, 2, 3], "b": null }
+        }
+    ]
+    """
+    let mons = parse_monitors_json(fixture)
+    assert mons.len() == 2
+
+    assert mons[0].name == "DP-1"
+    assert mons[0].id == 0
+    assert mons[0].x == -1920
+    assert mons[0].y == 0
+    assert mons[0].width == 1920
+    assert mons[0].height == 1080
+    assert mons[0].scale == 1.0
+    assert !mons[0].focused
+    assert mons[0].active_workspace_id == 1
+
+    assert mons[1].name == "HDMI-A-1"
+    assert mons[1].id == 1
+    assert mons[1].x == 0
+    assert mons[1].y == -200
+    assert mons[1].width == 3840
+    assert mons[1].height == 2160
+    assert mons[1].scale == 1.5
+    assert mons[1].focused
+    assert mons[1].active_workspace_id == 4
+}
+
+test "parse_monitors_json handles invalid json and non-array inputs" {
+    assert parse_monitors_json("").len() == 0
+    assert parse_monitors_json("{not valid json").len() == 0
+    assert parse_monitors_json("{}").len() == 0
+    assert parse_monitors_json("\"DP-1\"").len() == 0
+    assert parse_monitors_json("null").len() == 0
+    assert parse_monitors_json("[]").len() == 0
+}
+
+test "parse_monitors_json skips malformed entries and defaults optional fields" {
+    let fixture = """
+    [
+        123,
+        { "id": 9 },
+        { "name": "eDP-1", "width": 2560, "height": 1600 }
+    ]
+    """
+    let mons = parse_monitors_json(fixture)
+    assert mons.len() == 1
+    assert mons[0].name == "eDP-1"
+    assert mons[0].id == 0
+    assert mons[0].x == 0
+    assert mons[0].y == 0
+    assert mons[0].width == 2560
+    assert mons[0].height == 1600
+    assert mons[0].scale == 1.0
+    assert !mons[0].focused
+    assert mons[0].active_workspace_id == 0
+}
+
+test "parse_clients_json filters mapped/hidden/workspace/size and converts to monitor-local coords" {
+    let fixture = """
+    [
+        {
+            "address": "0x558ca346c790",
+            "mapped": true,
+            "hidden": false,
+            "at": [-1910, 52],
+            "size": [1900, 1018],
+            "workspace": { "id": 3, "name": "3" },
+            "class": "firefox",
+            "title": "Browser",
+            "grouped": []
+        },
+        {
+            "address": "0x2",
+            "mapped": false,
+            "hidden": false,
+            "at": [-1900, 60],
+            "size": [400, 300],
+            "workspace": { "id": 3, "name": "3" },
+            "title": "Unmapped"
+        },
+        {
+            "address": "0x3",
+            "mapped": true,
+            "hidden": true,
+            "at": [-1900, 60],
+            "size": [400, 300],
+            "workspace": { "id": 3, "name": "3" },
+            "title": "Hidden"
+        },
+        {
+            "address": "0x4",
+            "mapped": true,
+            "hidden": false,
+            "at": [-1900, 60],
+            "size": [400, 300],
+            "workspace": { "id": 1, "name": "1" },
+            "title": "WrongWorkspace"
+        },
+        {
+            "address": "0x5",
+            "mapped": true,
+            "hidden": false,
+            "at": [-1900, 60],
+            "size": [0, 300],
+            "workspace": { "id": 3, "name": "3" },
+            "title": "ZeroWidth"
+        },
+        {
+            "address": "0x6",
+            "mapped": true,
+            "hidden": false,
+            "at": [-1900, 60],
+            "size": [400, -10],
+            "workspace": { "id": 3, "name": "3" },
+            "title": "NegHeight"
+        },
+        {
+            "address": "0x7",
+            "mapped": true,
+            "hidden": false,
+            "at": [-1500, 200],
+            "size": [800, 600],
+            "workspace": { "id": 3, "name": "3" }
+        }
+    ]
+    """
+    let rects = parse_clients_json(fixture, 3, -1920, 0)
+    assert rects.len() == 2
+    assert rects[0] == WindowRect { x: 10, y: 52, w: 1900, h: 1018, title: "Browser" }
+    assert rects[1] == WindowRect { x: 420, y: 200, w: 800, h: 600, title: "" }
+}
+
+test "parse_clients_json handles positive monitor offset, negative workspace id, and bad json" {
+    let fixture = """
+    [
+        {
+            "mapped": true,
+            "hidden": false,
+            "at": [2020, 150],
+            "size": [640, 480],
+            "workspace": { "id": -99, "name": "special:scratch" },
+            "title": "Scratchpad"
+        }
+    ]
+    """
+    let rects = parse_clients_json(fixture, -99, 1920, 100)
+    assert rects.len() == 1
+    assert rects[0] == WindowRect { x: 100, y: 50, w: 640, h: 480, title: "Scratchpad" }
+
+    assert parse_clients_json("invalid", 1, 0, 0).len() == 0
+    assert parse_clients_json("{}", 1, 0, 0).len() == 0
+    assert parse_clients_json("[]", 1, 0, 0).len() == 0
+}
+
+test "build_unique_save_path picks non-colliding filenames under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+
+        let p1 = build_unique_save_path("/shots", "Enquadre 2026-12-26", "png")
+        assert p1 == "/shots/Enquadre 2026-12-26.png"
+
+        std.sys.Fs.write(p1, [1, 2, 3])?
+        let p2 = build_unique_save_path("/shots", "Enquadre 2026-12-26", "png")
+        assert p2 == "/shots/Enquadre 2026-12-26 (2).png"
+
+        std.sys.Fs.write(p2, [1, 2, 3])?
+        std.sys.Fs.write("/shots/Enquadre 2026-12-26 (3).png", [1, 2, 3])?
+        let p4 = build_unique_save_path("/shots", "Enquadre 2026-12-26", "png")
+        assert p4 == "/shots/Enquadre 2026-12-26 (4).png"
+
+        // Trailing slash and leading dot on extension are normalized cleanly.
+        let p_norm = build_unique_save_path("/shots/", "fresh", ".png")
+        assert p_norm == "/shots/fresh.png"
+    }
+}
+
+test "build_unique_save_path fills first available gap under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/caps")?
+        std.sys.Fs.write("/caps/shot.png", [0])?
+        std.sys.Fs.write("/caps/shot (3).png", [0])?
+        assert build_unique_save_path("/caps", "shot", "png") == "/caps/shot (2).png"
+    }
+}
+
+test "current_timestamp_stem returns formatted Enquadre timestamp" {
+    provide { std.sys.SystemProcess } {
+        let stem = current_timestamp_stem()
+        assert stem.starts_with("Enquadre ")
+        assert stem.len() > 10
+    }
+}
+
+test "save_png_to_folder creates nested dir and writes unique pngs under MemFs" {
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let .Some(path1) = save_png_to_folder("/home/user/Pictures/Enquadre", png.view_of()) else {
+            std.test.fail_msg("expected first save to succeed")
+            return
+        }
+        assert path1.starts_with("/home/user/Pictures/Enquadre/Enquadre ")
+        assert path1.ends_with(".png")
+        let read_back = std.sys.Fs.read(path1)?
+        assert read_back == png
+
+        let .Some(path2) = save_png_to_folder("/home/user/Pictures/Enquadre", png.view_of()) else {
+            std.test.fail_msg("expected second save to succeed")
+            return
+        }
+        assert path2 != path1
+        assert std.sys.Fs.exists(path2)?
+    }
+}
+
+test "run_after_command quotes file path and extracts http/https URLs" {
+    provide { std.sys.SystemProcess } {
+        let r_https = run_after_command("printf '  https://i.example.com/abc.png\\n'", "/tmp/a.png")
+        assert r_https == .Some("https://i.example.com/abc.png")
+
+        let r_http = run_after_command("printf 'http://localhost:8080/shot.png\\n'", "/tmp/a.png")
+        assert r_http == .Some("http://localhost:8080/shot.png")
+
+        let r_non_url = run_after_command("printf 'saved ok\\n'", "/tmp/a.png")
+        assert r_non_url == .None
+
+        let r_fail = run_after_command("printf 'https://ignored.example/x'; exit 1", "/tmp/a.png")
+        assert r_fail == .None
+
+        let r_empty = run_after_command("   ", "/tmp/a.png")
+        assert r_empty == .None
+
+        // Verify shell_quote preserves spaces, single quotes, and dollar signs literally.
+        let weird_path = "/tmp/my 'shot' $$USER.png"
+        let r_quoted = run_after_command("test {file} = \"/tmp/my 'shot' \\$$USER.png\" && printf 'https://ok.test/1'", weird_path)
+        assert r_quoted == .Some("https://ok.test/1")
+    }
+}
+
+test "dollar escape in sh positional args produces single dollar" {
+    assert "$$1".len() == 2
+    assert "$$1".byte(0) == '$'
+    assert "$$1".byte(1) == '1'
+    assert "$$?".len() == 2
+    assert "$$rc".len() == 3
+}
+
+test "Process.Test fallback behavior for process-backed helpers" {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
+        assert current_timestamp_stem() == "Enquadre screenshot"
+        assert query_monitors().len() == 0
+        assert query_active_monitor().is_none()
+        let dummy = MonitorInfo {
+            name: "DP-1"
+            id: 0
+            x: 0
+            y: 0
+            width: 1920
+            height: 1080
+            scale: 1.0
+            focused: true
+            active_workspace_id: 1
+        }
+        assert query_snap_windows(dummy).len() == 0
+        assert capture_monitor_png("DP-1", false).is_none()
+        assert copy_text_to_clipboard("hello")
+        let png: Vec<u8> = [137, 80, 78, 71]
+        assert copy_png_to_clipboard(png.view_of())
+        send_notification("Saved", "/tmp/test.png")
+    }
+}
+
+test "NativeIo fast IPC and screencopy fallback cleanly when unavailable" {
+    provide { std.sys.Env.Empty, NativeIo, std.sys.Process.Test, std.sys.MemFs } {
+        assert query_hypr_ipc("j/monitors").is_none()
+        assert query_monitors_fast().len() == 0
+        assert query_active_monitor_fast().is_none()
+        let dummy = MonitorInfo {
+            name: "DP-1"
+            id: 0
+            x: 0
+            y: 0
+            width: 1920
+            height: 1080
+            scale: 1.0
+            focused: true
+            active_workspace_id: 1
+        }
+        assert query_snap_windows_fast(dummy).len() == 0
+        assert capture_monitor_rgba("__enquadre_missing_output__", false).is_none()
+    }
+}
+
+test "NativeIo hypr_ipc returns -1 for missing socket and screencopy_take_rgba returns 0 when unstaged" {
+    provide { std.sys.Env.Test, NativeIo } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/tmp/enquadre-nonexistent-runtime")
+        std.sys.Env.Test.set("HYPRLAND_INSTANCE_SIGNATURE", "missing-sig")
+        assert query_hypr_ipc("j/monitors").is_none()
+
+        let empty_dst = Vec.filled<u8>(64u64, 0u8)
+        assert NativeIo.screencopy_take_rgba(mut empty_dst) == 0u64
+    }
+}
