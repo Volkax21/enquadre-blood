@@ -149,5 +149,6 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release create "$TAG" * \
+            -R "${{ github.repository }}" \
             --title "Enquadre Blood $TAG" \
             --generate-notes
