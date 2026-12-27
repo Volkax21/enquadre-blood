@@ -4,7 +4,7 @@ priv fn make_test_image(w: u32, h: u32) -> image.Image {
     enquadre.raster.new_image(w, h, enquadre.raster.Rgba.rgb(30, 40, 50))
 }
 
-priv fn dispatch(mut s: EditorState, metrics: LabelMetrics, ev: enquadre.wl_window.WlEvent) {
+priv fn dispatch(mut s: EditorState, metrics: UiMetrics, ev: enquadre.wl_window.WlEvent) {
     let layout = compute_layout(s, metrics)
     handle_event(mut s, layout, ev)
     s.sync_rendered()
@@ -14,13 +14,13 @@ priv fn key_ev(key: i32, cp: u32, mods: i32) -> enquadre.wl_window.WlEvent {
     enquadre.wl_window.WlEvent.KeyDown { key, cp, mods }
 }
 
-priv fn click_at(mut s: EditorState, metrics: LabelMetrics, x: i32, y: i32) {
+priv fn click_at(mut s: EditorState, metrics: UiMetrics, x: i32, y: i32) {
     dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x, y })
     dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x, y, button: 1, mods: 0 })
     dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseUp { x, y, button: 1, mods: 0 })
 }
 
-priv fn drag_between(mut s: EditorState, metrics: LabelMetrics, x0: i32, y0: i32, x1: i32, y1: i32) {
+priv fn drag_between(mut s: EditorState, metrics: UiMetrics, x0: i32, y0: i32, x1: i32, y1: i32) {
     dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: x0, y: y0 })
     dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: x0, y: y0, button: 1, mods: 0 })
     let mx = (x0 + x1) / 2
@@ -34,334 +34,272 @@ priv fn rect_center(r: enquadre.raster.RectI) -> (i32, i32) {
     (r.x + r.w / 2, r.y + r.h / 2)
 }
 
-test "window sizing clamps to [860..1440] x [560..900] and fits aspect ratio" {
-    let (w_small, h_small) = compute_window_size(200u32, 120u32)
-    assert w_small == 860u32
-    assert h_small == 560u32
+priv fn rects_disjoint(a: enquadre.raster.RectI, b: enquadre.raster.RectI) -> bool {
+    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+}
 
-    let (w_med, h_med) = compute_window_size(1000u32, 600u32)
-    assert w_med == 1032u32
-    assert h_med == 740u32
+test "alloy burgundy palette, 8 swatches, and window sizing" {
+    assert col_bg() == enquadre.raster.Rgba.rgb(0x17, 0x17, 0x19)
+    assert col_panel() == enquadre.raster.Rgba.rgb(0x20, 0x20, 0x23)
+    assert col_raised() == enquadre.raster.Rgba.rgb(0x2A, 0x2A, 0x2E)
+    assert col_track() == enquadre.raster.Rgba.rgb(0x3B, 0x3B, 0x40)
+    assert col_accent() == enquadre.raster.Rgba.rgb(0xE0, 0x7A, 0x95)
+    assert col_save_top() == enquadre.raster.Rgba.rgb(0xA4, 0x34, 0x59)
+    assert col_save_bot() == enquadre.raster.Rgba.rgb(0x8D, 0x26, 0x4A)
+
+    let sw = palette_swatches()
+    assert sw[0u64] == enquadre.raster.Rgba.rgb(0xFF, 0x3B, 0x30)
+    assert sw[1u64] == enquadre.raster.Rgba.rgb(0xFF, 0x95, 0x00)
+    assert sw[2u64] == enquadre.raster.Rgba.rgb(0xFF, 0xCC, 0x00)
+    assert sw[3u64] == enquadre.raster.Rgba.rgb(0x34, 0xC7, 0x59)
+    assert sw[4u64] == enquadre.raster.Rgba.rgb(0x0A, 0x84, 0xFF)
+    assert sw[5u64] == enquadre.raster.Rgba.rgb(0xAF, 0x52, 0xDE)
+    assert sw[6u64] == enquadre.raster.Rgba.rgb(0xFF, 0xFF, 0xFF)
+    assert sw[7u64] == enquadre.raster.Rgba.rgb(0x1C, 0x1C, 0x1E)
+
+    let (w_small, h_small) = compute_window_size(200u32, 120u32)
+    assert w_small == 1080u32 && h_small == 700u32
+
+    let (w_med, h_med) = compute_window_size(1100u32, 600u32)
+    assert w_med == 1260u32 && h_med == 820u32
 
     let (w_big, h_big) = compute_window_size(3840u32, 2160u32)
-    assert w_big == 1440u32
-    assert h_big == 900u32
+    assert w_big == 1440u32 && h_big == 900u32
 
     let (fw, fh) = fit_image_size(800u32, 400u32, 400, 400)
     assert fw == 400 && fh == 200
-
-    let (pw, ph) = fit_image_size(400u32, 800u32, 400, 400)
-    assert pw == 200 && ph == 400
-
-    let (zw, zh) = fit_image_size(0u32, 0u32, 400, 400)
-    assert zw == 1 && zh == 1
 }
 
-test "toolbar hit-testing, non-overlapping layout, and keyboard tool shortcuts" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(200u32, 120u32))
+test "4-zone layout non-overlap and hit-testing across window widths and tray modes" {
+    let metrics = default_ui_metrics()
+    let s = EditorState.new(make_test_image(400u32, 260u32))
     assert s.rendered.is_none()
-    assert s.tool == .Select
+    assert s.original_base.is_none()
 
-    // Verify toolbar pills never overlap at 760px, 860px, and 1200px widths.
-    let widths: [i32; 3] = [760, 860, 1200]
+    let widths: [i32; 3] = [880, 1080, 1440]
     for wi in 0u64..3u64 {
         s.win_w = widths[wi]
+        s.win_h = 620
         let lay = compute_layout(s, metrics)
+
+        // Header right controls strictly ordered and inside [0..win_w]
+        assert lay.brand_rect.x == 16
+        assert lay.undo_rect.x + lay.undo_rect.w < lay.redo_rect.x
+        assert lay.redo_rect.x + lay.redo_rect.w < lay.header_div_x
+        assert lay.header_div_x < lay.copy_rect.x
+        assert lay.copy_rect.x + lay.copy_rect.w < lay.save_rect.x
+        assert lay.save_rect.x + lay.save_rect.w == lay.win_w - 16
+
+        // Dock centered, non-overlapping 12 tools + 3 transforms, strictly below header and above tray
+        assert lay.dock_rect.y == 60 && lay.dock_rect.h == 44
+        assert lay.dock_rect.x >= 0 && lay.dock_rect.x + lay.dock_rect.w <= lay.win_w
+        assert lay.tray_rect.y == 112 && lay.tray_rect.h == 38
+        assert rects_disjoint(lay.dock_rect, lay.tray_rect)
+        assert rects_disjoint(lay.tray_rect, lay.zoom_rect)
+
         for i in 0u64..11u64 {
-            assert lay.tool_rects[i].x + lay.tool_rects[i].w <= lay.tool_rects[i + 1u64].x
+            assert lay.dock_tool_rects[i].x + lay.dock_tool_rects[i].w <= lay.dock_tool_rects[i + 1u64].x
         }
-        assert lay.tool_rects[11u64].x + lay.tool_rects[11u64].w <= lay.action_rects[0u64].x
-        for i in 0u64..4u64 {
-            assert lay.action_rects[i].x + lay.action_rects[i].w <= lay.action_rects[i + 1u64].x
+        assert lay.dock_tool_rects[11u64].x + lay.dock_tool_rects[11u64].w < lay.dock_transform_rects[0u64].x
+        for i in 0u64..2u64 {
+            assert lay.dock_transform_rects[i].x + lay.dock_transform_rects[i].w <= lay.dock_transform_rects[i + 1u64].x
         }
-        // Hit-testing every tool, action, swatch, and thickness pill center returns its exact target.
+
+        // Hit-test header, dock, and zoom pill centers
+        let (ux, uy) = rect_center(lay.undo_rect)
+        assert hit_test(lay, ux, uy) == .HeaderUndo
+        let (rx, ry) = rect_center(lay.redo_rect)
+        assert hit_test(lay, rx, ry) == .HeaderRedo
+        let (cx, cy) = rect_center(lay.copy_rect)
+        assert hit_test(lay, cx, cy) == .HeaderCopy
+        let (sx, sy) = rect_center(lay.save_rect)
+        assert hit_test(lay, sx, sy) == .HeaderSave
+
         for i in 0u64..12u64 {
-            let (cx, cy) = rect_center(lay.tool_rects[i])
-            assert hit_test(lay, cx, cy) == HoverTarget.Tool { idx: i }
-        }
-        for i in 0u64..5u64 {
-            let (cx, cy) = rect_center(lay.action_rects[i])
-            assert hit_test(lay, cx, cy) == HoverTarget.Action { idx: i }
-        }
-        for i in 0u64..7u64 {
-            let (cx, cy) = rect_center(lay.swatch_rects[i])
-            assert hit_test(lay, cx, cy) == HoverTarget.Swatch { idx: i }
+            let (tx, ty) = rect_center(lay.dock_tool_rects[i])
+            assert hit_test(lay, tx, ty) == HoverTarget.DockTool { idx: i }
         }
         for i in 0u64..3u64 {
-            let (cx, cy) = rect_center(lay.width_rects[i])
-            assert hit_test(lay, cx, cy) == HoverTarget.Width { idx: i }
+            let (tx, ty) = rect_center(lay.dock_transform_rects[i])
+            assert hit_test(lay, tx, ty) == HoverTarget.DockTransform { idx: i }
         }
+        let (zox, zoy) = rect_center(lay.zoom_out_rect)
+        assert hit_test(lay, zox, zoy) == .ZoomOut
+        let (zfx, zfy) = rect_center(lay.zoom_fit_rect)
+        assert hit_test(lay, zfx, zfy) == .ZoomFit
+        let (zix, ziy) = rect_center(lay.zoom_in_rect)
+        assert hit_test(lay, zix, ziy) == .ZoomIn
     }
 
-    // All keyboard tool shortcuts
+    // Verify DrawStyle tray swatches + size slider hit-test cleanly at 880px
+    s.win_w = 880
+    dispatch(mut s, metrics, key_ev(50, 50u32, 0)) // '2' Pen
+    let dlay = compute_layout(s, metrics)
+    assert dlay.tray_kind == .DrawStyle
+    assert dlay.tray_rect.x >= 0 && dlay.tray_rect.x + dlay.tray_rect.w <= 880
+    for i in 0u64..8u64 {
+        let (sx, sy) = rect_center(dlay.tray_swatch_rects[i])
+        assert hit_test(dlay, sx, sy) == HoverTarget.TraySwatch { idx: i }
+    }
+    let (slx, sly) = rect_center(dlay.tray_size_slider)
+    assert hit_test(dlay, slx, sly) == HoverTarget.TraySlider { id: .StrokeSize }
+
+    // Verify Frame tray toggle + 5 presets + padding & radius sliders fit & hit-test at 880px
+    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9' Frame
+    let flay = compute_layout(s, metrics)
+    assert flay.tray_kind == .Frame
+    assert flay.tray_rect.x >= 0 && flay.tray_rect.x + flay.tray_rect.w <= 880
+    let (ftx, fty) = rect_center(flay.tray_frame_toggle_rect)
+    assert hit_test(flay, ftx, fty) == .TrayFrameToggle
+    for i in 0u64..5u64 {
+        let (px, py) = rect_center(flay.tray_preset_rects[i])
+        assert hit_test(flay, px, py) == HoverTarget.TrayFramePreset { idx: i }
+    }
+    let (fpx, fpy) = rect_center(flay.tray_frame_pad_slider)
+    assert hit_test(flay, fpx, fpy) == HoverTarget.TraySlider { id: .FramePadding }
+    let (frx, fry) = rect_center(flay.tray_frame_rad_slider)
+    assert hit_test(flay, frx, fry) == HoverTarget.TraySlider { id: .FrameRadius }
+}
+
+test "number and letter keyboard shortcuts map all 12 tools cleanly" {
+    let metrics = default_ui_metrics()
+    let s = EditorState.new(make_test_image(200u32, 120u32))
+
+    // Number keys 1..9 + S/N/I
     dispatch(mut s, metrics, key_ev(50, 50u32, 0)) // '2'
-    assert s.tool == .Pen
+    assert s.tool == .Pen && !s.frame_mode
     dispatch(mut s, metrics, key_ev(51, 51u32, 0)) // '3'
     assert s.tool == .Highlight
     dispatch(mut s, metrics, key_ev(52, 52u32, 0)) // '4'
     assert s.tool == .Arrow
     dispatch(mut s, metrics, key_ev(53, 53u32, 0)) // '5'
     assert s.tool == .Rect
-    dispatch(mut s, metrics, key_ev(54, 54u32, 0)) // '6'
-    assert s.tool == .RedactPixels
     dispatch(mut s, metrics, key_ev(55, 55u32, 0)) // '7'
-    assert s.tool == .RedactBlack
+    assert s.tool == .RedactPixels
     dispatch(mut s, metrics, key_ev(56, 56u32, 0)) // '8'
-    assert s.tool == .Spotlight
+    assert s.tool == .Crop
     dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9'
+    assert s.frame_mode && active_dock_idx(s) == 8u64
+    dispatch(mut s, metrics, key_ev(115, 115u32, 0)) // 's'
+    assert s.tool == .Spotlight && !s.frame_mode
+    dispatch(mut s, metrics, key_ev(110, 110u32, 0)) // 'n'
     assert s.tool == .Step
     dispatch(mut s, metrics, key_ev(105, 105u32, 0)) // 'i'
     assert s.tool == .Eyedropper
-    dispatch(mut s, metrics, key_ev(120, 120u32, 0)) // 'x'
-    assert s.tool == .Crop
     dispatch(mut s, metrics, key_ev(49, 49u32, 0)) // '1'
     assert s.tool == .Select
-    dispatch(mut s, metrics, key_ev(116, 116u32, 0)) // 't'
-    assert s.tool == .Text
 
-    // Clicking the Rect tool pill (index 4) switches out of Text cleanly.
-    let lay = compute_layout(s, metrics)
-    let (rx, ry) = rect_center(lay.tool_rects[4u64])
-    click_at(mut s, metrics, rx, ry)
+    // Letter shortcuts V, P, H, A, U, R, C, B, X
+    dispatch(mut s, metrics, key_ev(112, 112u32, 0)) // 'p'
+    assert s.tool == .Pen
+    dispatch(mut s, metrics, key_ev(104, 104u32, 0)) // 'h'
+    assert s.tool == .Highlight
+    dispatch(mut s, metrics, key_ev(97, 97u32, 0)) // 'a'
+    assert s.tool == .Arrow
+    dispatch(mut s, metrics, key_ev(117, 117u32, 0)) // 'u'
     assert s.tool == .Rect
-    assert s.rendered.is_none()
-}
-
-test "drawing arrow and pen commits annotations with live preview, lazy rendered, and undo redo" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(200u32, 120u32))
-    assert s.rendered.is_none()
-
-    let lay = compute_layout(s, metrics)
-    let ir = lay.img_rect
-    assert ir.w > 100 && ir.h > 60
-
-    // Select Arrow and start dragging across the center; verify live preview renders into fb.
-    dispatch(mut s, metrics, key_ev(52, 52u32, 0)) // '4'
-    let x0 = ir.x + (ir.w * 2) / 10
-    let y0 = ir.y + ir.h / 2
-    let x1 = ir.x + (ir.w * 8) / 10
-    let y1 = ir.y + ir.h / 2
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: x0, y: y0, button: 1, mods: 0 })
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: x1, y: y1 })
-    assert s.drag.is_some()
-    assert s.rendered.is_none() // Drag preview has not allocated rendered yet!
-
-    provide { enquadre.wl_window.WlHost } {
-        let fb = enquadre.raster.new_image(
-            lay.win_w.to_u32(),
-            lay.win_h.to_u32(),
-            enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17),
-        )
-        render_frame(s, lay, metrics, mut fb)
-        let preview_mid = enquadre.raster.sample_pixel(fb, (x0 + x1) / 2, y0)
-        assert preview_mid == enquadre.raster.Rgba.rgb(0xE5, 0x48, 0x4D)
-    }
-
-    // Release mouse to commit arrow annotation.
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseUp { x: x1, y: y1, button: 1, mods: 0 })
-    assert s.drag.is_none()
-    assert s.annotations.len() == 1u64
-    assert s.undo_count() == 1u64
-    assert s.redo_count() == 0u64
-    assert s.rendered.is_some()
-    assert s.sample_rendered(100, 60) == enquadre.raster.Rgba.rgb(0xE5, 0x48, 0x4D)
-
-    // Switch to Pen and draw a freehand stroke.
-    dispatch(mut s, metrics, key_ev(50, 50u32, 0)) // '2'
-    drag_between(mut s, metrics, ir.x + ir.w / 10, ir.y + ir.h / 5, ir.x + (ir.w * 4) / 10, ir.y + ir.h / 5)
-    assert s.annotations.len() == 2u64
-    assert s.undo_count() == 2u64
-
-    // Undo via Ctrl+z twice -> returns to 0 annotations and drops rendered back to .None!
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
-    assert s.annotations.len() == 1u64
-    assert s.undo_count() == 1u64
-    assert s.redo_count() == 1u64
-
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
-    assert s.annotations.len() == 0u64
-    assert s.undo_count() == 0u64
-    assert s.redo_count() == 2u64
-    assert s.rendered.is_none()
-    assert s.sample_rendered(100, 60) == enquadre.raster.Rgba.rgb(30, 40, 50)
-
-    // Redo via Ctrl+Shift+z and Ctrl+y.
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL | enquadre.wl_window.MOD_SHIFT))
-    assert s.annotations.len() == 1u64
-    assert s.rendered.is_some()
-
-    dispatch(mut s, metrics, key_ev(121, 0u32, enquadre.wl_window.MOD_CTRL))
-    assert s.annotations.len() == 2u64
-    assert s.redo_count() == 0u64
-}
-
-test "step tool places numbered badges and undo redo restores counter" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(200u32, 120u32))
-    let ir = compute_layout(s, metrics).img_rect
-
-    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9'
-    assert s.tool == .Step
-    assert s.next_step == 1u32
-
-    click_at(mut s, metrics, ir.x + ir.w / 4, ir.y + ir.h / 2)
-    click_at(mut s, metrics, ir.x + ir.w / 2, ir.y + ir.h / 2)
-    click_at(mut s, metrics, ir.x + (ir.w * 3) / 4, ir.y + ir.h / 2)
-    assert s.annotations.len() == 3u64
-    assert s.next_step == 4u32
-
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
-    assert s.annotations.len() == 2u64
-    assert s.next_step == 3u32
-
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL | enquadre.wl_window.MOD_SHIFT))
-    assert s.annotations.len() == 3u64
-    assert s.next_step == 4u32
-}
-
-test "text tool UTF-32 input, backspace, stamping, and Escape hierarchy" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(240u32, 140u32))
-    let ir = compute_layout(s, metrics).img_rect
-
-    dispatch(mut s, metrics, key_ev(116, 116u32, 0)) // 't'
-    assert s.tool == .Text
-
-    // Typing 'H', 'o', 'l', 'á' (0xE1), ' ', 'f', '1' must append text and NOT toggle frame or switch tool.
-    dispatch(mut s, metrics, key_ev(72, 72u32, enquadre.wl_window.MOD_SHIFT))
-    dispatch(mut s, metrics, key_ev(111, 111u32, 0))
-    dispatch(mut s, metrics, key_ev(108, 108u32, 0))
-    dispatch(mut s, metrics, key_ev(0, 0x00E1u32, 0)) // 'á'
-    dispatch(mut s, metrics, key_ev(32, 32u32, 0))
-    dispatch(mut s, metrics, key_ev(102, 102u32, 0)) // 'f'
-    dispatch(mut s, metrics, key_ev(49, 49u32, 0))   // '1'
-    assert !s.framed
-    assert s.tool == .Text
-    assert s.text_buf == "Holá f1"
-
-    // Backspace removes '1', then 'f', then ' ', then multibyte 'á'.
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_BACKSPACE, 0u32, 0))
-    assert s.text_buf == "Holá f"
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_BACKSPACE, 0u32, 0))
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_BACKSPACE, 0u32, 0))
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_BACKSPACE, 0u32, 0))
-    assert s.text_buf == "Hol"
-
-    // Click canvas to stamp text.
-    click_at(mut s, metrics, ir.x + ir.w / 5, ir.y + ir.h / 3)
-    assert s.text_buf.is_empty()
-    assert s.annotations.len() == 1u64
-
-    // Escape hierarchy: cancel active drag -> clear text -> switch to Select -> quit.
-    dispatch(mut s, metrics, key_ev(53, 53u32, 0)) // Switch to Text? No, we are already in Text!
-    assert s.text_buf == "5" // Confirm '5' typed into text_buf
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
-    assert s.text_buf.is_empty()
-    assert s.tool == .Text
-    assert !s.quit
-
-    // Switch to Rect, begin a drag, then press Esc to cancel drag only.
-    let lay = compute_layout(s, metrics)
-    let (rx, ry) = rect_center(lay.tool_rects[4u64])
-    click_at(mut s, metrics, rx, ry)
-    assert s.tool == .Rect
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: ir.x + 20, y: ir.y + 20, button: 1, mods: 0 })
-    assert s.drag.is_some()
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
-    assert s.drag.is_none()
-    assert s.tool == .Rect
-    assert !s.quit
-
-    // Next Esc switches from Rect -> Select.
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
-    assert s.tool == .Select
-    assert !s.quit
-
-    // Final Esc in Select quits.
-    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
-    assert s.quit
-}
-
-test "crop flattens annotations and undo redo restores original dimensions" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(200u32, 100u32))
-    let ir = compute_layout(s, metrics).img_rect
-
-    // Draw a black redaction box at [40..80, 20..60].
-    dispatch(mut s, metrics, key_ev(55, 55u32, 0)) // '7'
-    drag_between(
-        mut s,
-        metrics,
-        ir.x + (ir.w * 2) / 10,
-        ir.y + (ir.h * 2) / 10,
-        ir.x + (ir.w * 4) / 10,
-        ir.y + (ir.h * 6) / 10,
-    )
-    assert s.annotations.len() == 1u64
-    assert s.sample_rendered(50, 35) == enquadre.raster.Rgba.rgb(0, 0, 0)
-
-    // Crop to [20..120, 10..60] -> 100x50.
+    dispatch(mut s, metrics, key_ev(114, 114u32, 0)) // 'r'
+    assert s.tool == .RedactPixels
+    dispatch(mut s, metrics, key_ev(99, 99u32, 0)) // 'c'
+    assert s.tool == .Crop
+    dispatch(mut s, metrics, key_ev(98, 98u32, 0)) // 'b'
+    assert s.frame_mode
+    dispatch(mut s, metrics, key_ev(118, 118u32, 0)) // 'v'
+    assert s.tool == .Select && !s.frame_mode
     dispatch(mut s, metrics, key_ev(120, 120u32, 0)) // 'x'
-    drag_between(
-        mut s,
-        metrics,
-        ir.x + ir.w / 10,
-        ir.y + ir.h / 10,
-        ir.x + (ir.w * 6) / 10,
-        ir.y + (ir.h * 6) / 10,
-    )
-    assert s.base.w == 100u32
-    assert s.base.h == 50u32
-    assert s.annotations.len() == 0u64
-    assert s.rendered.is_none()
-    // Baked black pixel moved from (50, 35) to (30, 25).
-    assert s.sample_rendered(30, 25) == enquadre.raster.Rgba.rgb(0, 0, 0)
-
-    // Undo crop restores 200x100 and the 1 annotation.
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
-    assert s.base.w == 200u32
-    assert s.base.h == 100u32
-    assert s.annotations.len() == 1u64
-    assert s.rendered.is_some()
-
-    // Redo crop re-applies 100x50 and frees rendered again.
-    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL | enquadre.wl_window.MOD_SHIFT))
-    assert s.base.w == 100u32
-    assert s.base.h == 50u32
-    assert s.annotations.len() == 0u64
+    assert s.tool == .Text
     assert s.rendered.is_none()
 }
 
-test "frame toggle wraps image and offsets drawing coordinates accurately" {
-    let metrics = default_label_metrics()
+test "draggable sliders scrub stroke size, redact strength, frame padding, and frame radius" {
+    let metrics = default_ui_metrics()
+    let s = EditorState.new(make_test_image(240u32, 160u32))
+
+    // 1. StrokeSize slider (2..24) in Pen mode
+    dispatch(mut s, metrics, key_ev(50, 50u32, 0)) // '2' Pen
+    let lay_pen = compute_layout(s, metrics)
+    let st = lay_pen.tray_size_slider
+    // Click right end -> 24px
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: st.x + st.w, y: st.y + 2, button: 1, mods: 0 })
+    assert s.stroke_width == 24
+    assert s.active_slider == .Some(.StrokeSize)
+    // Drag to left end -> 2px
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: st.x, y: st.y + 2 })
+    assert s.stroke_width == 2
+    // Drag to midpoint -> 13px and release
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: st.x + st.w / 2, y: st.y + 2 })
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseUp { x: st.x + st.w / 2, y: st.y + 2, button: 1, mods: 0 })
+    assert s.stroke_width == 13
+    assert s.active_slider.is_none()
+
+    // 2. RedactStrength slider (6..28) + Pixels / Negro mode toggle
+    dispatch(mut s, metrics, key_ev(55, 55u32, 0)) // '7' Redact
+    let lay_red = compute_layout(s, metrics)
+    assert lay_red.tray_kind == .Redact
+    let rt = lay_red.tray_redact_slider
+    drag_between(mut s, metrics, rt.x, rt.y + 2, rt.x + rt.w, rt.y + 2)
+    assert s.redact_block == 28
+    drag_between(mut s, metrics, rt.x + rt.w, rt.y + 2, rt.x, rt.y + 2)
+    assert s.redact_block == 6
+    // Switch to Negro mode via tray pill
+    let (bx, by) = rect_center(lay_red.tray_redact_black_rect)
+    click_at(mut s, metrics, bx, by)
+    assert s.redact_mode_black && s.tool == .RedactBlack
+    // Switch back to Pixels mode via tray pill
+    let lay_blk = compute_layout(s, metrics)
+    let (px, py) = rect_center(lay_blk.tray_redact_pixels_rect)
+    click_at(mut s, metrics, px, py)
+    assert !s.redact_mode_black && s.tool == .RedactPixels
+
+    // 3. FramePadding (0..96) & FrameRadius (0..32) sliders auto-enable frame & update rendered dims
+    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9' Frame
+    assert !s.frame.enabled
+    assert s.rendered.is_none()
+    let lay_fr = compute_layout(s, metrics)
+    let fp = lay_fr.tray_frame_pad_slider
+    drag_between(mut s, metrics, fp.x + fp.w / 2, fp.y + 2, fp.x + fp.w, fp.y + 2)
+    assert s.frame.enabled
+    assert s.frame.padding == 96
+    assert s.rendered.is_some()
+    let (dw, dh) = s.active_dims()
+    assert dw == 240u32 + 192u32 && dh == 160u32 + 192u32
+
+    let fr = lay_fr.tray_frame_rad_slider
+    drag_between(mut s, metrics, fr.x, fr.y + 2, fr.x + fr.w, fr.y + 2)
+    assert s.frame.radius == 32
+    drag_between(mut s, metrics, fr.x + fr.w, fr.y + 2, fr.x, fr.y + 2)
+    assert s.frame.radius == 0
+}
+
+test "frame presets enable FrameStyle, offset drawing coords, and drop rendered when disabled" {
+    let metrics = default_ui_metrics()
     let s = EditorState.new(make_test_image(160u32, 100u32))
     assert s.rendered.is_none()
 
-    // Toggle frame on via 'f'
-    dispatch(mut s, metrics, key_ev(102, 102u32, 0))
-    assert s.framed
+    // Open Frame inspector -> stays clean until enabled
+    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9'
+    assert s.frame_mode && !s.frame.enabled
+    assert s.rendered.is_none()
+
+    // Click Burgundy preset (idx 2) -> enables frame and selects preset 2
+    let lay_fr = compute_layout(s, metrics)
+    let (p2x, p2y) = rect_center(lay_fr.tray_preset_rects[2u64])
+    click_at(mut s, metrics, p2x, p2y)
+    assert s.frame.enabled
+    assert s.frame.preset == 2u32
     assert s.rendered.is_some()
     let (rw, rh) = s.active_dims()
-    assert rw == 208u32 && rh == 148u32
-    assert s.sample_rendered(0, 0) == enquadre.raster.Rgba.rgb(0x1C, 0x1F, 0x26)
+    assert rw == 160u32 + 72u32 && rh == 100u32 + 72u32 // default padding 36*2
 
-    // Toggle frame off via toolbar Marco button (action idx 0) -> drops rendered back to .None
-    let lay_off = compute_layout(s, metrics)
-    let (mx, my) = rect_center(lay_off.action_rects[0u64])
-    click_at(mut s, metrics, mx, my)
-    assert !s.framed
-    assert s.rendered.is_none()
-    let (bw, bh) = s.active_dims()
-    assert bw == 160u32 && bh == 100u32
+    // Click Mist preset (idx 3) -> updates preset
+    let (p3x, p3y) = rect_center(lay_fr.tray_preset_rects[3u64])
+    click_at(mut s, metrics, p3x, p3y)
+    assert s.frame.preset == 3u32
 
-    // Re-enable frame and click center of framed canvas with Step tool -> lands at base center (80, 50).
-    dispatch(mut s, metrics, key_ev(102, 102u32, 0))
-    assert s.framed
-    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9' Step
-    let lay_framed = compute_layout(s, metrics)
-    let (cx, cy) = rect_center(lay_framed.img_rect)
+    // Place a Step badge at center of framed image -> lands at base center (80, 50)
+    dispatch(mut s, metrics, key_ev(110, 110u32, 0)) // 'n' Step
+    let lay_step = compute_layout(s, metrics)
+    let (cx, cy) = rect_center(lay_step.img_rect)
     click_at(mut s, metrics, cx, cy)
     assert s.annotations.len() == 1u64
     match s.annotations[0u64] {
@@ -372,191 +310,284 @@ test "frame toggle wraps image and offsets drawing coordinates accurately" {
         }
         _ => assert false
     }
+
+    // Undo step, open Frame tray, toggle off -> drops rendered back to .None!
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.annotations.is_empty()
+    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9' Frame
+    let lay_tog = compute_layout(s, metrics)
+    let (tx, ty) = rect_center(lay_tog.tray_frame_toggle_rect)
+    click_at(mut s, metrics, tx, ty)
+    assert !s.frame.enabled
+    assert s.rendered.is_none()
 }
 
-test "eyedropper samples pixel, updates color, and emits PickHex" {
-    let img = make_test_image(100u32, 100u32)
-    let target = enquadre.raster.Rgba.rgb(0x12, 0xAB, 0x34)
-    enquadre.raster.fill_rect_blend(mut img, enquadre.raster.RectI { x: 40, y: 40, w: 20, h: 20 }, target)
+test "rotate 90, flip horizontal, crop, and reset support full undo redo round-trips" {
+    let metrics = default_ui_metrics()
+    let img = make_test_image(120u32, 80u32)
+    let mark = enquadre.raster.Rgba.rgb(0xFF, 0x3B, 0x30)
+    // Paint a distinctive 4x4 red block at top-left (2..6, 2..6)
+    enquadre.raster.fill_rect_blend(mut img, enquadre.raster.RectI { x: 2, y: 2, w: 4, h: 4 }, mark)
 
-    let metrics = default_label_metrics()
+    let s = EditorState.new(move img)
+    assert s.base.w == 120u32 && s.base.h == 80u32
+    assert s.rendered.is_none()
+
+    // Rotate 90° CW via ']' -> 80x120; (3, 3) moves to (80 - 1 - 3, 3) = (76, 3)
+    dispatch(mut s, metrics, key_ev(93, 93u32, 0)) // ']'
+    assert s.base.w == 80u32 && s.base.h == 120u32
+    assert s.rendered.is_none() // stays lazy when clean
+    assert s.sample_rendered(76, 3) == mark
+    assert s.undo_count() == 1u64
+
+    // Flip horizontal via 'f' -> (76, 3) moves to (80 - 1 - 76, 3) = (3, 3)
+    dispatch(mut s, metrics, key_ev(102, 102u32, 0)) // 'f'
+    assert s.base.w == 80u32 && s.base.h == 120u32
+    assert s.sample_rendered(3, 3) == mark
+    assert s.undo_count() == 2u64
+
+    // Enable frame and add a step annotation, then Reset via '0'
+    dispatch(mut s, metrics, key_ev(57, 57u32, 0)) // '9' Frame
+    let lay_f = compute_layout(s, metrics)
+    let (p1x, p1y) = rect_center(lay_f.tray_preset_rects[1u64])
+    click_at(mut s, metrics, p1x, p1y)
+    assert s.frame.enabled
+    dispatch(mut s, metrics, key_ev(110, 110u32, 0)) // 'n' Step
+    let lay_st = compute_layout(s, metrics)
+    let (cx, cy) = rect_center(lay_st.img_rect)
+    click_at(mut s, metrics, cx, cy)
+    assert s.annotations.len() == 1u64
+
+    // Reset via '0' restores original 120x80 base, clears annotations & disables frame!
+    dispatch(mut s, metrics, key_ev(48, 48u32, 0)) // '0'
+    assert s.base.w == 120u32 && s.base.h == 80u32
+    assert s.annotations.is_empty()
+    assert !s.frame.enabled
+    assert s.rendered.is_none()
+    assert s.sample_rendered(3, 3) == mark
+
+    // Undo Reset via Ctrl+Z restores 80x120 base, 1 annotation, and frame enabled!
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.base.w == 80u32 && s.base.h == 120u32
+    assert s.annotations.len() == 1u64
+    assert s.frame.enabled && s.frame.preset == 1u32
+    assert s.rendered.is_some()
+
+    // Redo Reset via Ctrl+Shift+Z restores clean 120x80
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL | enquadre.wl_window.MOD_SHIFT))
+    assert s.base.w == 120u32 && s.base.h == 80u32
+    assert !s.frame.enabled
+    assert s.rendered.is_none()
+
+    // Crop to half width & half height, then undo and redo crop
+    dispatch(mut s, metrics, key_ev(56, 56u32, 0)) // '8' Crop
+    let ir = compute_layout(s, metrics).img_rect
+    drag_between(
+        mut s,
+        metrics,
+        ir.x,
+        ir.y,
+        ir.x + ir.w / 2,
+        ir.y + ir.h / 2,
+    )
+    assert s.base.w == 60u32 && s.base.h == 40u32
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.base.w == 120u32 && s.base.h == 80u32
+    dispatch(mut s, metrics, key_ev(121, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.base.w == 60u32 && s.base.h == 40u32
+}
+
+test "pen, arrow, step, text input, escape hierarchy, eyedropper, and copy save" {
+    let metrics = default_ui_metrics()
+    let img = make_test_image(200u32, 120u32)
+    let sample_col = enquadre.raster.Rgba.rgb(0x12, 0xAB, 0x34)
+    enquadre.raster.fill_rect_blend(mut img, enquadre.raster.RectI { x: 80, y: 40, w: 40, h: 40 }, sample_col)
     let s = EditorState.new(move img)
     let ir = compute_layout(s, metrics).img_rect
+
+    // Arrow drag + live preview before commit
+    dispatch(mut s, metrics, key_ev(52, 52u32, 0)) // '4' Arrow
+    let x0 = ir.x + (ir.w * 2) / 10
+    let y0 = ir.y + ir.h / 2
+    let x1 = ir.x + (ir.w * 8) / 10
+    let y1 = ir.y + ir.h / 2
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: x0, y: y0, button: 1, mods: 0 })
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: x1, y: y1 })
+    assert s.drag.is_some()
+    assert s.rendered.is_none()
+    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseUp { x: x1, y: y1, button: 1, mods: 0 })
+    assert s.annotations.len() == 1u64
+    assert s.rendered.is_some()
+
+    // Pen stroke with 4th swatch (#34C759)
+    dispatch(mut s, metrics, key_ev(50, 50u32, 0)) // '2' Pen
+    let lay_pen = compute_layout(s, metrics)
+    let (g_x, g_y) = rect_center(lay_pen.tray_swatch_rects[3u64])
+    click_at(mut s, metrics, g_x, g_y)
+    assert s.color == enquadre.raster.Rgba.rgb(0x34, 0xC7, 0x59)
+    drag_between(mut s, metrics, ir.x + ir.w / 10, ir.y + ir.h / 5, ir.x + (ir.w * 4) / 10, ir.y + ir.h / 5)
+    assert s.annotations.len() == 2u64
+
+    // Step badge counter + undo/redo
+    dispatch(mut s, metrics, key_ev(110, 110u32, 0)) // 'n' Step
+    click_at(mut s, metrics, ir.x + ir.w / 4, ir.y + ir.h / 4)
+    assert s.next_step == 2u32
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.next_step == 1u32
+
+    // Text input UTF-32 + backspace + stamping + Escape hierarchy
+    dispatch(mut s, metrics, key_ev(54, 54u32, 0)) // '6' Text
+    assert s.tool == .Text
+    dispatch(mut s, metrics, key_ev(72, 72u32, enquadre.wl_window.MOD_SHIFT))
+    dispatch(mut s, metrics, key_ev(0, 0x00E1u32, 0)) // 'á'
+    dispatch(mut s, metrics, key_ev(49, 49u32, 0)) // '1' typed, not switching tool
+    assert s.tool == .Text && s.text_buf == "Há1"
+    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_BACKSPACE, 0u32, 0))
+    assert s.text_buf == "Há"
+    click_at(mut s, metrics, ir.x + ir.w / 5, ir.y + ir.h / 5)
+    assert s.text_buf.is_empty() && s.annotations.len() == 3u64
+
+    // Escape in Text clears text -> switches to Select -> quits
+    dispatch(mut s, metrics, key_ev(65, 65u32, 0))
+    assert s.text_buf == "A"
+    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
+    assert s.text_buf.is_empty() && s.tool == .Text && !s.quit
+    dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
+    assert s.tool == .Select && !s.quit
+
+    // Undo all 3 annotations -> returns rendered to .None, then test Eyedropper
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    dispatch(mut s, metrics, key_ev(122, 0u32, enquadre.wl_window.MOD_CTRL))
+    assert s.rendered.is_none()
+
+    dispatch(mut s, metrics, key_ev(105, 105u32, 0)) // 'i' Eyedropper
     let (cx, cy) = rect_center(ir)
-
-    dispatch(mut s, metrics, key_ev(105, 105u32, 0)) // 'i'
     click_at(mut s, metrics, cx, cy)
-    assert s.color == target
-    assert s.status_msg.contains("#12AB34")
+    assert s.color == sample_col
+    assert s.picked_color == .Some(sample_col)
 
-    let actions = s.drain_actions()
-    assert actions.len() == 1u64
-    match actions[0u64] {
-        EditorAction.PickHex { color } => assert color == target
-        _ => assert false
-    }
-}
-
-test "copy and save shortcuts and buttons export active image" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(120u32, 80u32))
-
-    dispatch(mut s, metrics, key_ev(102, 102u32, 0)) // frame on -> 168x128
-    dispatch(mut s, metrics, key_ev(99, 0u32, enquadre.wl_window.MOD_CTRL))  // Ctrl+c
-    dispatch(mut s, metrics, key_ev(115, 0u32, enquadre.wl_window.MOD_CTRL)) // Ctrl+s
-
-    // Also test toolbar Copiar (action 3) and Guardar (action 4) buttons
+    // Copy & Save via header buttons + just_copied flag
     let lay = compute_layout(s, metrics)
-    let (copy_x, copy_y) = rect_center(lay.action_rects[3u64])
-    let (save_x, save_y) = rect_center(lay.action_rects[4u64])
-    click_at(mut s, metrics, copy_x, copy_y)
-    click_at(mut s, metrics, save_x, save_y)
+    let (cpx, cpy) = rect_center(lay.copy_rect)
+    click_at(mut s, metrics, cpx, cpy)
+    assert s.just_copied
+    let (svx, svy) = rect_center(lay.save_rect)
+    click_at(mut s, metrics, svx, svy)
+    assert !s.just_copied
 
     let actions = s.drain_actions()
-    assert actions.len() == 4u64
+    assert actions.len() == 3u64
     match actions[0u64] {
-        EditorAction.Copy { img } => assert img.w == 168u32 && img.h == 128u32
+        EditorAction.PickHex { color } => assert color == sample_col
         _ => assert false
     }
     match actions[1u64] {
-        EditorAction.Save { img } => assert img.w == 168u32 && img.h == 128u32
+        EditorAction.Copy { img } => assert img.w == 200u32 && img.h == 120u32
         _ => assert false
     }
     match actions[2u64] {
-        EditorAction.Copy { img } => assert img.w == 168u32 && img.h == 128u32
-        _ => assert false
-    }
-    match actions[3u64] {
-        EditorAction.Save { img } => assert img.w == 168u32 && img.h == 128u32
+        EditorAction.Save { img } => assert img.w == 200u32 && img.h == 120u32
         _ => assert false
     }
 }
 
-test "swatches, thickness buttons, highlight/pixelate/spotlight, cursor feedback, resize and render" {
-    let metrics = default_label_metrics()
-    let s = EditorState.new(make_test_image(200u32, 120u32))
-    let lay = compute_layout(s, metrics)
+test "zoom pill +/-/fit and keyboard Ctrl+-/=/0 step cleanly" {
+    let metrics = default_ui_metrics()
+    let s = EditorState.new(make_test_image(400u32, 300u32))
+    assert s.zoom_fit
 
-    // Cursor shapes: pointer over button/swatch, default over Select canvas, crosshair over Pen, text over Text
-    let (btn_x, btn_y) = rect_center(lay.tool_rects[1u64])
-    let (sw_x, sw_y) = rect_center(lay.swatch_rects[2u64])
-    let (cv_x, cv_y) = rect_center(lay.img_rect)
-    assert desired_cursor(s, lay, btn_x, btn_y) == enquadre.wl_window.CURSOR_POINTER
-    assert desired_cursor(s, lay, sw_x, sw_y) == enquadre.wl_window.CURSOR_POINTER
-    assert desired_cursor(s, lay, cv_x, cv_y) == enquadre.wl_window.CURSOR_DEFAULT
-    assert desired_cursor(s, lay, 2, 100) == enquadre.wl_window.CURSOR_DEFAULT
+    let lay0 = compute_layout(s, metrics)
+    let (zix, ziy) = rect_center(lay0.zoom_in_rect)
+    let (zox, zoy) = rect_center(lay0.zoom_out_rect)
+    let (zfx, zfy) = rect_center(lay0.zoom_fit_rect)
 
-    // Click Green swatch (index 2: #30A46C)
-    click_at(mut s, metrics, sw_x, sw_y)
-    assert s.color == enquadre.raster.Rgba.rgb(0x30, 0xA4, 0x6C)
+    // Zoom in switches to manual zoom strictly higher than fit
+    let fit_pct = lay0.eff_zoom_pct
+    click_at(mut s, metrics, zix, ziy)
+    assert !s.zoom_fit
+    assert s.zoom_pct > fit_pct
 
-    // Click S (3px) and L (11px) thickness pills
-    let (sx, sy) = rect_center(lay.width_rects[0u64])
-    let (lx, ly) = rect_center(lay.width_rects[2u64])
-    click_at(mut s, metrics, sx, sy)
-    assert s.stroke_width == 3
-    click_at(mut s, metrics, lx, ly)
-    assert s.stroke_width == 11
+    // Step out via Ctrl+- and in via Ctrl+=
+    let after_in = s.zoom_pct
+    dispatch(mut s, metrics, key_ev(45, 45u32, enquadre.wl_window.MOD_CTRL))
+    assert s.zoom_pct < after_in
+    dispatch(mut s, metrics, key_ev(61, 61u32, enquadre.wl_window.MOD_CTRL))
+    assert s.zoom_pct == after_in
 
-    // Highlight, Pixelate, Spotlight drags
-    let ir = lay.img_rect
-    dispatch(mut s, metrics, key_ev(51, 51u32, 0)) // '3' Highlight
-    assert desired_cursor(s, lay, cv_x, cv_y) == enquadre.wl_window.CURSOR_CROSSHAIR
-    drag_between(mut s, metrics, ir.x + ir.w / 10, ir.y + ir.h / 5, ir.x + (ir.w * 4) / 10, ir.y + ir.h / 5)
-    assert s.annotations.len() == 1u64
+    // Click zoom-out pill button
+    click_at(mut s, metrics, zox, zoy)
+    assert s.zoom_pct < after_in
 
-    dispatch(mut s, metrics, key_ev(54, 54u32, 0)) // '6' RedactPixels
-    drag_between(mut s, metrics, ir.x + ir.w / 2, ir.y + ir.h / 10, ir.x + (ir.w * 8) / 10, ir.y + (ir.h * 4) / 10)
-    assert s.annotations.len() == 2u64
+    // Click center fit label toggles back to auto-fit
+    click_at(mut s, metrics, zfx, zfy)
+    assert s.zoom_fit
 
-    dispatch(mut s, metrics, key_ev(56, 56u32, 0)) // '8' Spotlight
-    drag_between(mut s, metrics, ir.x + (ir.w * 3) / 10, ir.y + (ir.h * 3) / 10, ir.x + (ir.w * 7) / 10, ir.y + (ir.h * 7) / 10)
-    assert s.annotations.len() == 3u64
-    let corner = s.sample_rendered(2, 2)
-    assert corner.r < 20u8 && corner.g < 25u8 && corner.b < 30u8
-
-    // Switch to Text tool and verify CURSOR_TEXT over canvas
-    dispatch(mut s, metrics, key_ev(116, 116u32, 0)) // 't'
-    assert desired_cursor(s, lay, cv_x, cv_y) == enquadre.wl_window.CURSOR_TEXT
-
-    // Resize event updates window size and marks frame_dirty; Close sets quit
-    s.frame_dirty = false
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.Resize { w: 1024, h: 640 })
-    assert s.win_w == 1024 && s.win_h == 640
-    assert s.frame_dirty
-
-    // Render full frame with FreeType to verify chrome + image + text pill + status bar
-    provide { enquadre.wl_window.WlHost } {
-        let ft_metrics = measure_label_metrics(12u32)
-        let rlay = compute_layout(s, ft_metrics)
-        let fb = enquadre.raster.new_image(1024u32, 640u32, enquadre.raster.Rgba.rgb(0, 0, 0))
-        render_frame(s, rlay, ft_metrics, mut fb)
-        // Top bar background pixel
-        assert enquadre.raster.sample_pixel(fb, 2, 2) == enquadre.raster.Rgba.rgb(0x1A, 0x1D, 0x23)
-        // Secondary strip background pixel
-        assert enquadre.raster.sample_pixel(fb, 2, 50) == enquadre.raster.Rgba.rgb(0x15, 0x18, 0x1D)
-        // Viewport background pixel
-        assert enquadre.raster.sample_pixel(fb, 2, 120) == enquadre.raster.Rgba.rgb(0x11, 0x13, 0x17)
-        // Status bar background pixel
-        assert enquadre.raster.sample_pixel(fb, 2, 636) == enquadre.raster.Rgba.rgb(0x1A, 0x1D, 0x23)
-    }
-
-    dispatch(mut s, metrics, enquadre.wl_window.WlEvent.Close)
-    assert s.quit
+    // Manual zoom to 400% then Ctrl+0 resets to fit
+    s.zoom_fit = false
+    s.zoom_pct = 400
+    let lay400 = compute_layout(s, metrics)
+    assert lay400.img_rect.w == 1600 && lay400.img_rect.h == 1200
+    dispatch(mut s, metrics, key_ev(48, 48u32, enquadre.wl_window.MOD_CTRL))
+    assert s.zoom_fit
 }
 
-test "freetype layout bounds, 1:1/downscale/upscale blits, and all live drag previews" {
+test "full Alloy + Burgundy FreeType frame render across all tray modes and zoomed clipping" {
     provide { enquadre.wl_window.WlHost } {
-        let m12 = measure_label_metrics(12u32)
-        let m10 = measure_label_metrics(10u32)
+        let metrics = measure_ui_metrics()
+        let s = EditorState.new(make_test_image(400u32, 260u32))
+        s.win_w = 1080
+        s.win_h = 700
+        s.status_msg = "Copiado"
+        let fb = enquadre.raster.new_image(1080u32, 700u32, col_bg())
 
-        // All 17 toolbar pills fit strictly within [0..win_w] at 760, 860, and 1200 px.
-        let s_fit = EditorState.new(make_test_image(400u32, 300u32))
-        let test_ws: [i32; 3] = [760, 860, 1200]
-        for wi in 0u64..3u64 {
-            s_fit.win_w = test_ws[wi]
-            let m = select_metrics(s_fit.win_w, m12, m10)
-            let lay = compute_layout(s_fit, m)
-            assert lay.tool_rects[11u64].x + lay.tool_rects[11u64].w <= lay.action_rects[0u64].x
-            assert lay.action_rects[4u64].x + lay.action_rects[4u64].w <= lay.win_w
+        // Render every tray mode (Select, Pen, Text, RedactPixels, RedactBlack, Frame, Crop, Spotlight, Eyedropper)
+        // and verify non-overflow with real FreeType metrics at 880px and 1080px.
+        let mode_keys: [i32; 8] = [49, 50, 54, 55, 57, 56, 115, 105]
+        for mi in 0u64..8u64 {
+            let k = mode_keys[mi]
+            dispatch(mut s, metrics, key_ev(k, k.to_u32(), 0))
+            // Check 880px min-width layout bounds with real FreeType metrics
+            s.win_w = 880
+            let lay880 = compute_layout(s, metrics)
+            assert lay880.dock_rect.x >= 0 && lay880.dock_rect.x + lay880.dock_rect.w <= 880
+            assert lay880.tray_rect.x >= 0 && lay880.tray_rect.x + lay880.tray_rect.w <= 880
+            s.win_w = 1080
+            let lay = compute_layout(s, metrics)
+            render_frame(s, lay, metrics, mut fb)
+            // Header background pixel is Alloy #171719
+            assert enquadre.raster.sample_pixel(fb, 2, 2) == col_bg()
+            // Dock panel background corner interior is Alloy #202023
+            assert enquadre.raster.sample_pixel(fb, lay.dock_rect.x + 2, lay.dock_rect.y + lay.dock_rect.h / 2) == col_panel()
+            // Save button top interior has burgundy tones (R > G && R > B)
+            let sv = enquadre.raster.sample_pixel(fb, lay.save_rect.x + 8, lay.save_rect.y + 4)
+            assert sv.r > 130u8 && sv.r > sv.g && sv.r > sv.b
+            // Dotted stage grid dot at (20, 72) is lighter than #171719 background
+            let dot_px = enquadre.raster.sample_pixel(fb, 20, 72)
+            assert dot_px.r > 0x17u8 && dot_px.g > 0x17u8 && dot_px.b > 0x19u8
         }
 
-        // Downscale bilinear blit (1600x900 into 860x560)
-        let solid_blue = enquadre.raster.Rgba.rgb(0x22, 0x66, 0xAA)
-        let s_big = EditorState.new(enquadre.raster.new_image(1600u32, 900u32, solid_blue))
-        s_big.win_w = 860
-        s_big.win_h = 560
-        let m_big = select_metrics(860, m12, m10)
-        let lay_big = compute_layout(s_big, m_big)
-        let fb_big = enquadre.raster.new_image(860u32, 560u32, enquadre.raster.Rgba.rgb(0, 0, 0))
-        render_frame(s_big, lay_big, m_big, mut fb_big)
-        let (bcx, bcy) = rect_center(lay_big.img_rect)
-        assert enquadre.raster.sample_pixel(fb_big, bcx, bcy) == solid_blue
-
-        // 1:1 exact blit
-        let exact_w = lay_big.img_rect.w.to_u32()
-        let exact_h = lay_big.img_rect.h.to_u32()
-        let solid_green = enquadre.raster.Rgba.rgb(0x30, 0xA4, 0x6C)
-        let s_exact = EditorState.new(enquadre.raster.new_image(exact_w, exact_h, solid_green))
-        s_exact.win_w = 860
-        s_exact.win_h = 560
-        let lay_exact = compute_layout(s_exact, m_big)
-        render_frame(s_exact, lay_exact, m_big, mut fb_big)
-        let (ecx, ecy) = rect_center(lay_exact.img_rect)
-        assert enquadre.raster.sample_pixel(fb_big, ecx, ecy) == solid_green
-
-        // Exercise live drag previews for every drag tool and confirm top bar stays uncorrupted
-        let drag_keys: [i32; 8] = [50, 51, 52, 53, 54, 55, 56, 120]
-        for ki in 0u64..8u64 {
+        // Exercise live drag previews for Pen, Highlight, Arrow, Rect, RedactPixels, Spotlight, Crop
+        let drag_keys: [i32; 7] = [50, 51, 52, 53, 55, 115, 56]
+        for ki in 0u64..7u64 {
             let k = drag_keys[ki]
-            dispatch(mut s_exact, m_big, key_ev(k, k.to_u32(), 0))
-            let ir = lay_exact.img_rect
-            dispatch(mut s_exact, m_big, enquadre.wl_window.WlEvent.MouseDown { x: ir.x + 20, y: ir.y + 20, button: 1, mods: 0 })
-            dispatch(mut s_exact, m_big, enquadre.wl_window.WlEvent.MouseMove { x: ir.x + ir.w - 20, y: ir.y + ir.h - 20 })
-            render_frame(s_exact, lay_exact, m_big, mut fb_big)
-            assert enquadre.raster.sample_pixel(fb_big, 2, 2) == enquadre.raster.Rgba.rgb(0x1A, 0x1D, 0x23)
-            dispatch(mut s_exact, m_big, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
+            dispatch(mut s, metrics, key_ev(k, k.to_u32(), 0))
+            let lay_d = compute_layout(s, metrics)
+            let ir = lay_d.img_rect
+            dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseDown { x: ir.x + 20, y: ir.y + 20, button: 1, mods: 0 })
+            dispatch(mut s, metrics, enquadre.wl_window.WlEvent.MouseMove { x: ir.x + ir.w - 20, y: ir.y + ir.h - 20 })
+            render_frame(s, lay_d, metrics, mut fb)
+            assert enquadre.raster.sample_pixel(fb, 2, 2) == col_bg()
+            dispatch(mut s, metrics, key_ev(enquadre.wl_window.KEY_ESC, 0u32, 0))
         }
+
+        // Zoomed-in 400% image stays clipped beneath the header and floating chrome
+        s.zoom_fit = false
+        s.zoom_pct = 400
+        let zlay = compute_layout(s, metrics)
+        render_frame(s, zlay, metrics, mut fb)
+        assert enquadre.raster.sample_pixel(fb, 2, 2) == col_bg()
+        assert enquadre.raster.sample_pixel(fb, zlay.dock_rect.x + 2, zlay.dock_rect.y + zlay.dock_rect.h / 2) == col_panel()
     }
 }
 

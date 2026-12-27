@@ -281,3 +281,288 @@ test "png_encode and decode round-trip preserves rendered pixels" {
     // Verify exact lossless pixel-for-pixel equality.
     assert decoded.pixels.view_of().eq(rendered.pixels.view_of())
 }
+
+test "rotate_90_cw maps coordinates and 4x rotation is identity" {
+    let src = new_image(5, 3, Rgba.rgb(0, 0, 0))
+    for y in 0i32..3i32 {
+        for x in 0i32..5i32 {
+            blend_pixel(mut src, x, y, Rgba.rgb((x * 40 + 10).to_u8(), (y * 70 + 20).to_u8(), ((x + y) * 25).to_u8()))
+        }
+    }
+    let r1 = rotate_90_cw(src)
+    assert r1.w == 3 && r1.h == 5
+    // (x, y) -> (src.h - 1 - y, x)
+    assert sample_pixel(r1, 2, 0) == sample_pixel(src, 0, 0)
+    assert sample_pixel(r1, 2, 4) == sample_pixel(src, 4, 0)
+    assert sample_pixel(r1, 0, 0) == sample_pixel(src, 0, 2)
+    assert sample_pixel(r1, 0, 4) == sample_pixel(src, 4, 2)
+    assert sample_pixel(r1, 1, 2) == sample_pixel(src, 2, 1)
+
+    let r2 = rotate_90_cw(r1)
+    let r3 = rotate_90_cw(r2)
+    let r4 = rotate_90_cw(r3)
+    assert r4.w == src.w && r4.h == src.h
+    assert r4.pixels.view_of().eq(src.pixels.view_of())
+
+    let empty = image.Image { w: 0, h: 4, pixels: [] }
+    let empty_rot = rotate_90_cw(empty)
+    assert empty_rot.w == 4 && empty_rot.h == 0 && empty_rot.pixels.len() == 0
+}
+
+test "flip_horizontal mirrors rows and 2x flip is identity" {
+    let src = new_image(5, 3, Rgba.rgb(0, 0, 0))
+    for y in 0i32..3i32 {
+        for x in 0i32..5i32 {
+            blend_pixel(mut src, x, y, Rgba.rgb((x * 45 + 5).to_u8(), (y * 80 + 15).to_u8(), 200))
+        }
+    }
+    let f1 = flip_horizontal(src)
+    assert f1.w == 5 && f1.h == 3
+    for y in 0i32..3i32 {
+        for x in 0i32..5i32 {
+            assert sample_pixel(f1, 4 - x, y) == sample_pixel(src, x, y)
+        }
+    }
+    let f2 = flip_horizontal(f1)
+    assert f2.w == src.w && f2.h == src.h
+    assert f2.pixels.view_of().eq(src.pixels.view_of())
+}
+
+test "frame_preset_swatch and FrameStyle defaults" {
+    let def = FrameStyle {}
+    assert !def.enabled && def.preset == 0u32 && def.padding == 36 && def.radius == 14
+    assert frame_preset_swatch(0) == Rgba.rgb(0x2B, 0x31, 0x3E)
+    assert frame_preset_swatch(1) == Rgba.rgb(0x23, 0x3E, 0x7A)
+    assert frame_preset_swatch(2) == Rgba.rgb(0x8D, 0x26, 0x4A)
+    assert frame_preset_swatch(3) == Rgba.rgb(0xB3, 0xCC, 0xF0)
+    assert frame_preset_swatch(4) == Rgba.rgb(0xE3, 0xC4, 0xB8)
+    assert frame_preset_swatch(99) == Rgba.rgb(0x2B, 0x31, 0x3E)
+}
+
+test "apply_frame_style disabled and all 5 mesh presets" {
+    let src = new_image(36, 24, Rgba.rgb(245, 246, 248))
+    // Put a translucent pixel inside the interior to verify fast-path fallback.
+    let idx = (12u64 * 36u64 + 18u64) * 4
+    src.pixels[idx] = 255
+    src.pixels[idx + 1] = 0
+    src.pixels[idx + 2] = 0
+    src.pixels[idx + 3] = 128
+
+    // Disabled returns exact clone.
+    let off = apply_frame_style(src, FrameStyle { enabled: false, preset: 2, padding: 20, radius: 10 })
+    assert off.w == src.w && off.h == src.h
+    assert off.pixels.view_of().eq(src.pixels.view_of())
+
+    // Zero padding and zero radius returns exact clone.
+    let noop = apply_frame_style(src, FrameStyle { enabled: true, preset: 1, padding: 0, radius: 0 })
+    assert noop.w == src.w && noop.h == src.h
+    assert noop.pixels.view_of().eq(src.pixels.view_of())
+
+    let corners: Vec<Rgba> = []
+    for preset in 0u32..5u32 {
+        let style = FrameStyle { enabled: true, preset, padding: 16, radius: 8 }
+        let framed = apply_frame_style(src, style)
+        assert framed.w == 36 + 32 && framed.h == 24 + 32
+        // Opaque interior pixel is copied verbatim via fast path.
+        assert sample_pixel(framed, 16 + 10, 16 + 10) == Rgba.rgb(245, 246, 248)
+        // Translucent interior pixel blends over mesh backdrop and outputs opaque alpha.
+        let semi = sample_pixel(framed, 16 + 18, 16 + 12)
+        assert semi.a == 255 && semi.r > 120
+        // Rounded corner at (pad, pad) is clipped to backdrop rather than raw white source.
+        let rounded_corner = sample_pixel(framed, 16, 16)
+        assert rounded_corner != Rgba.rgb(245, 246, 248)
+        // Mesh gradient varies between top-left and bottom-right corners.
+        let tl = sample_pixel(framed, 1, 1)
+        let br = sample_pixel(framed, framed.w.to_i32() - 2, framed.h.to_i32() - 2)
+        assert tl != br
+        corners.push(tl)
+    }
+
+    // All 5 presets produce distinct backdrop colors.
+    for i in 0u64..5u64 {
+        for j in (i + 1)..5u64 {
+            assert corners[i] != corners[j]
+        }
+    }
+    // Mist (3) and Linen (4) are light presets; Graphite (0), Ocean (1), Burgundy (2) are darker.
+    assert corners[3].b > 180
+    assert corners[4].r > 180
+    assert corners[2].r > corners[2].b
+    assert corners[1].b > corners[1].r
+}
+
+test "render_annotations_with_frame handles empty and annotated inputs" {
+    let base = new_image(40, 30, Rgba.rgb(230, 232, 236))
+    let empty: Vec<Annotation> = []
+    let same = render_annotations_with_frame(base, empty.view_of(), FrameStyle {})
+    assert same.w == 40 && same.h == 30
+    assert same.pixels.view_of().eq(base.pixels.view_of())
+
+    let style = FrameStyle { enabled: true, preset: 2, padding: 12, radius: 6 }
+    let framed_empty = render_annotations_with_frame(base, empty.view_of(), style)
+    assert framed_empty.w == 64 && framed_empty.h == 54
+    assert sample_pixel(framed_empty, 12 + 20, 12 + 15) == Rgba.rgb(230, 232, 236)
+
+    let items: Vec<Annotation> = [
+        Annotation.RedactBlack { rect: RectI { x: 10, y: 10, w: 12, h: 10 } },
+    ]
+    let framed_ann = render_annotations_with_frame(base, items.view_of(), style)
+    assert framed_ann.w == 64 && framed_ann.h == 54
+    assert sample_pixel(framed_ann, 12 + 15, 12 + 15) == Rgba.rgb(0, 0, 0)
+}
+
+test "draw_tool_icon renders all 12 tools crisply within bounds" {
+    let tools: [Tool; 12] = [
+        Tool.Select,
+        Tool.Pen,
+        Tool.Highlight,
+        Tool.Arrow,
+        Tool.Rect,
+        Tool.Text,
+        Tool.RedactPixels,
+        Tool.RedactBlack,
+        Tool.Crop,
+        Tool.Spotlight,
+        Tool.Step,
+        Tool.Eyedropper,
+    ]
+    let rendered: Vec<image.Image> = []
+    for i in 0u64..12u64 {
+        let img = new_image(24, 24, Rgba.rgb(0, 0, 0))
+        draw_tool_icon(mut img, tools[i], 4, 4, 16, Rgba.rgb(255, 255, 255))
+        // Outside the 16x16 box must remain untouched.
+        assert sample_pixel(img, 0, 0) == Rgba.rgb(0, 0, 0)
+        assert sample_pixel(img, 23, 23) == Rgba.rgb(0, 0, 0)
+        assert sample_pixel(img, 3, 12) == Rgba.rgb(0, 0, 0)
+        assert sample_pixel(img, 20, 12) == Rgba.rgb(0, 0, 0)
+        let lit: u32 = 0
+        let aa: u32 = 0
+        for y in 4i32..20i32 {
+            for x in 4i32..20i32 {
+                let p = sample_pixel(img, x, y)
+                if p.r > 150 { lit += 1 }
+                if p.r > 0 && p.r < 255 { aa += 1 }
+            }
+        }
+        assert lit >= 20 && lit <= 200
+        assert aa > 0
+        rendered.push(move img)
+    }
+    // Every tool icon has a distinct rendered silhouette.
+    for i in 0u64..12u64 {
+        for j in (i + 1)..12u64 {
+            assert !rendered[i].pixels.view_of().eq(rendered[j].pixels.view_of())
+        }
+    }
+}
+
+test "draw_ui_icon renders all 14 ui icons and preserves symmetry" {
+    let u0 = UiIcon.Brand
+    let u1 = u0
+    assert u0 == u1 && u0 != UiIcon.Download
+
+    let icons: [UiIcon; 14] = [
+        UiIcon.Brand,
+        UiIcon.Frame,
+        UiIcon.Rotate,
+        UiIcon.Flip,
+        UiIcon.Reset,
+        UiIcon.Undo,
+        UiIcon.Redo,
+        UiIcon.Copy,
+        UiIcon.Download,
+        UiIcon.Tick,
+        UiIcon.Minus,
+        UiIcon.Plus,
+        UiIcon.Pixels,
+        UiIcon.Black,
+    ]
+    let rendered: Vec<image.Image> = []
+    let lit_counts: Vec<u32> = []
+    for i in 0u64..14u64 {
+        let img = new_image(24, 24, Rgba.rgb(0, 0, 0))
+        draw_ui_icon(mut img, icons[i], 4, 4, 16, Rgba.rgb(240, 244, 250))
+        assert sample_pixel(img, 0, 0) == Rgba.rgb(0, 0, 0)
+        assert sample_pixel(img, 23, 23) == Rgba.rgb(0, 0, 0)
+        let lit: u32 = 0
+        for y in 4i32..20i32 {
+            for x in 4i32..20i32 {
+                if sample_pixel(img, x, y).r > 180 {
+                    lit += 1
+                }
+            }
+        }
+        assert lit >= 10 && lit <= 200
+        lit_counts.push(lit)
+        rendered.push(move img)
+    }
+    // Every UI icon is distinct.
+    for i in 0u64..14u64 {
+        for j in (i + 1)..14u64 {
+            assert !rendered[i].pixels.view_of().eq(rendered[j].pixels.view_of())
+        }
+    }
+    // Plus (11) has more lit pixels than Minus (10).
+    assert lit_counts[11] > lit_counts[10]
+    // Undo (5) flipped horizontally equals Redo (6).
+    let undo_flipped = flip_horizontal(rendered[5])
+    assert undo_flipped.pixels.view_of().eq(rendered[6].pixels.view_of())
+}
+
+test "draw_dot_grid places dots on spacing grid and clips safely" {
+    let bg = Rgba.rgb(16, 18, 22)
+    let dot = Rgba.rgb(80, 90, 104)
+    let img = new_image(30, 24, bg)
+    draw_dot_grid(mut img, 2, 3, 20, 15, 6, dot)
+    // Dots at x in {2, 8, 14, 20}, y in {3, 9, 15} -> 4 * 3 = 12 dots.
+    assert sample_pixel(img, 2, 3) == dot
+    assert sample_pixel(img, 8, 9) == dot
+    assert sample_pixel(img, 20, 15) == dot
+    // Off-grid pixel untouched.
+    assert sample_pixel(img, 3, 3) == bg
+    assert sample_pixel(img, 26, 15) == bg
+    let count: u32 = 0
+    for y in 0i32..24i32 {
+        for x in 0i32..30i32 {
+            if sample_pixel(img, x, y) == dot {
+                count += 1
+            }
+        }
+    }
+    assert count == 12
+
+    // Negative origin clips cleanly without panicking.
+    let img2 = new_image(12, 12, bg)
+    draw_dot_grid(mut img2, -4, -4, 20, 20, 5, dot)
+    // First grid point >= 0 from -4 with spacing 5 is 1, then 6, 11.
+    assert sample_pixel(img2, 1, 1) == dot
+    assert sample_pixel(img2, 6, 6) == dot
+    assert sample_pixel(img2, 0, 0) == bg
+}
+
+test "draw_gradient_rounded_rect interpolates vertically with rounded corners and border" {
+    let bg = Rgba.rgb(18, 20, 26)
+    let top = Rgba.rgb(0xA4, 0x34, 0x59)
+    let bot = Rgba.rgb(0x8D, 0x26, 0x4A)
+    let border = Rgba.rgba(255, 255, 255, 80)
+    let img = new_image(60, 40, bg)
+    draw_gradient_rounded_rect(mut img, 5, 5, 50, 30, 8, top, bot, border)
+
+    // Outer rounded corner pixel at (5, 5) is outside the rounded rect -> unchanged bg.
+    assert sample_pixel(img, 5, 5) == bg
+    assert sample_pixel(img, 54, 34) == bg
+    // Outside rect entirely is unchanged bg.
+    assert sample_pixel(img, 0, 0) == bg
+
+    // Interior gradient transitions monotonically from top (#A43459) to bottom (#8D264A).
+    let p_top = sample_pixel(img, 30, 7)
+    let p_mid = sample_pixel(img, 30, 20)
+    let p_bot = sample_pixel(img, 30, 32)
+    assert p_top.r > p_mid.r && p_mid.r > p_bot.r
+    assert p_top.g > p_mid.g && p_mid.g > p_bot.g
+    assert p_top.b > p_mid.b && p_mid.b > p_bot.b
+
+    // Top border pixel at (30, 5) is brightened by the translucent white border.
+    let p_border = sample_pixel(img, 30, 5)
+    assert p_border.r > p_top.r && p_border.g > p_top.g
+}
