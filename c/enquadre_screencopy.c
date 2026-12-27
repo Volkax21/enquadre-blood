@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -8,10 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -839,4 +842,109 @@ int64_t enquadre_hypr_ipc(
         return (int64_t)total;
     }
     return -1;
+}
+
+uint32_t enquadre_platform_copy_image(
+    const uint8_t *png_ptr,
+    size_t png_len,
+    const uint8_t *rgba_ptr,
+    size_t rgba_len,
+    uint32_t w,
+    uint32_t h
+) {
+    (void)png_ptr;
+    (void)png_len;
+    (void)rgba_ptr;
+    (void)rgba_len;
+    (void)w;
+    (void)h;
+    return 0u;
+}
+
+uint32_t enquadre_platform_copy_text(const uint8_t *text_ptr, size_t text_len) {
+    (void)text_ptr;
+    (void)text_len;
+    return 0u;
+}
+
+uint64_t enquadre_platform_timestamp(uint8_t *out_ptr, size_t out_cap) {
+    if (out_ptr == NULL || out_cap == 0u) {
+        return 0ULL;
+    }
+    time_t now = time(NULL);
+    struct tm lt;
+    if (localtime_r(&now, &lt) == NULL) {
+        return 0ULL;
+    }
+    int n = snprintf(
+        (char *)out_ptr,
+        out_cap,
+        "Enquadre %04d-%02d-%02d %02d.%02d.%02d",
+        lt.tm_year + 1900,
+        lt.tm_mon + 1,
+        lt.tm_mday,
+        lt.tm_hour,
+        lt.tm_min,
+        lt.tm_sec
+    );
+    if (n <= 0) {
+        return 0ULL;
+    }
+    size_t written = (size_t)n;
+    if (written >= out_cap) {
+        written = out_cap - 1u;
+    }
+    return (uint64_t)written;
+}
+
+void enquadre_platform_sleep_ms(uint32_t ms) {
+    if (ms == 0u) {
+        return;
+    }
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &req) < 0 && errno == EINTR) {
+    }
+}
+
+static int g_capture_lock_fd = -1;
+
+uint32_t enquadre_platform_try_capture_lock(void) {
+    if (g_capture_lock_fd >= 0) {
+        return 1u;
+    }
+    char path[PATH_MAX];
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    int n = 0;
+    if (xdg != NULL && xdg[0] != '\0') {
+        n = snprintf(path, sizeof(path), "%s/enquadre-capture.lock", xdg);
+    } else {
+        n = snprintf(path, sizeof(path), "/tmp/enquadre-capture.lock");
+    }
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        snprintf(path, sizeof(path), "/tmp/enquadre-capture.lock");
+    }
+
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0 && xdg != NULL && xdg[0] != '\0') {
+        fd = open("/tmp/enquadre-capture.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) {
+        return 0u;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        close(fd);
+        return 0u;
+    }
+    g_capture_lock_fd = fd;
+    return 1u;
+}
+
+void enquadre_platform_release_capture_lock(void) {
+    if (g_capture_lock_fd >= 0) {
+        (void)flock(g_capture_lock_fd, LOCK_UN);
+        close(g_capture_lock_fd);
+        g_capture_lock_fd = -1;
+    }
 }

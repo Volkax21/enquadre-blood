@@ -295,14 +295,27 @@ pub fn format_settings(s: Settings) -> str {
     out
 }
 
-pub fn config_dir() -> str needs { std.sys.Env } {
+pub fn config_dir_for(is_windows: bool) -> str needs { std.sys.Env } {
     if std.sys.Env.var("ENQUADRE_SETTINGS_DIR") is .Some(dir) && !dir.is_empty() {
         return dir
     }
+    if is_windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app_data) && !local_app_data.is_empty() {
+            return std.path.join(local_app_data, "Enquadre")
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(userprofile) && !userprofile.is_empty() {
+            return std.path.join(userprofile, "Enquadre")
+        }
+        return "Enquadre"
+    }
     if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.join(std.path.join(home, ".config"), "Enquadre")
+        return std.path.join(home, ".config/Enquadre")
     }
     ".config/Enquadre"
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    config_dir_for(std.os.windows())
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
@@ -328,13 +341,21 @@ pub fn save_settings(s: Settings) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn resolve_save_folder(s: Settings) -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
+pub fn resolve_save_folder_for(s: Settings, is_windows: bool) -> str needs { std.sys.Env } {
+    let home: str = if is_windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(up) && !up.is_empty() {
+            up
+        } else {
+            std.sys.Env.var("HOME") ?? ""
+        }
+    } else {
+        std.sys.Env.var("HOME") ?? ""
+    }
     if s.folder is .Some(raw) && !raw.is_empty() {
         if raw == "~" {
             return if !home.is_empty() { home } else { "~" }
         }
-        if raw.starts_with("~/") {
+        if raw.starts_with("~/") || raw.starts_with("~\\") {
             if !home.is_empty() {
                 let rest: view str = raw[2..]
                 return std.path.join(home, rest.to_owned())
@@ -343,11 +364,23 @@ pub fn resolve_save_folder(s: Settings) -> str needs { std.sys.Env } {
         }
         return raw.clone()
     }
-    if !home.is_empty() {
-        std.path.join(std.path.join(home, "Imágenes"), "Capturas")
+    if is_windows {
+        if !home.is_empty() {
+            std.path.join(home, "Pictures")
+        } else {
+            "Pictures"
+        }
     } else {
-        "Imágenes/Capturas"
+        if !home.is_empty() {
+            std.path.join(std.path.join(home, "Imágenes"), "Capturas")
+        } else {
+            "Imágenes/Capturas"
+        }
     }
+}
+
+pub fn resolve_save_folder(s: Settings) -> str needs { std.sys.Env } {
+    resolve_save_folder_for(s, std.os.windows())
 }
 
 pub fn should_quick_copy(s: Settings, trigger: Trigger) -> bool {

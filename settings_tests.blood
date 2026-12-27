@@ -204,30 +204,39 @@ test "quick actions matrix" {
 test "config_dir config_path and resolve_save_folder tilde expansion" {
     let env = env_from([("HOME", "/home/user")])?
     provide { std.sys.Env.Fixed(move env) } {
-        assert config_dir() == "/home/user/.config/Enquadre"
-        assert config_path() == "/home/user/.config/Enquadre/settings.txt"
+        assert config_dir_for(false) == "/home/user/.config/Enquadre"
+        assert config_dir() == config_dir_for(std.os.windows())
+        assert config_path() == std.path.join(config_dir(), "settings.txt")
 
         let def_s = Settings {}
-        assert resolve_save_folder(def_s) == "/home/user/Imágenes/Capturas"
+        assert resolve_save_folder_for(def_s, false) == "/home/user/Imágenes/Capturas"
+        assert resolve_save_folder(def_s) == resolve_save_folder_for(def_s, std.os.windows())
 
         let tilde_s = Settings { folder: .Some("~/Pictures/Shots") }
+        assert resolve_save_folder_for(tilde_s, false) == "/home/user/Pictures/Shots"
         assert resolve_save_folder(tilde_s) == "/home/user/Pictures/Shots"
 
         let tilde_only = Settings { folder: .Some("~") }
+        assert resolve_save_folder_for(tilde_only, false) == "/home/user"
         assert resolve_save_folder(tilde_only) == "/home/user"
 
         let tilde_slash = Settings { folder: .Some("~/") }
+        assert resolve_save_folder_for(tilde_slash, false) == "/home/user"
         assert resolve_save_folder(tilde_slash) == "/home/user"
 
         let abs_s = Settings { folder: .Some("/mnt/captures") }
+        assert resolve_save_folder_for(abs_s, false) == "/mnt/captures"
         assert resolve_save_folder(abs_s) == "/mnt/captures"
     }
 
     let env_override = env_from([
         ("HOME", "/home/user")
+        ("LOCALAPPDATA", "C:/Users/user/AppData/Local")
         ("ENQUADRE_SETTINGS_DIR", "/tmp/custom-enquadre")
     ])?
     provide { std.sys.Env.Fixed(move env_override) } {
+        assert config_dir_for(false) == "/tmp/custom-enquadre"
+        assert config_dir_for(true) == "/tmp/custom-enquadre"
         assert config_dir() == "/tmp/custom-enquadre"
         assert config_path() == "/tmp/custom-enquadre/settings.txt"
     }
@@ -237,13 +246,53 @@ test "config_dir config_path and resolve_save_folder tilde expansion" {
         ("ENQUADRE_SETTINGS_DIR", "")
     ])?
     provide { std.sys.Env.Fixed(move env_empty_override) } {
-        assert config_dir() == "/home/user/.config/Enquadre"
+        assert config_dir_for(false) == "/home/user/.config/Enquadre"
     }
 
     provide { std.sys.Env.Empty } {
-        assert config_dir() == ".config/Enquadre"
-        assert resolve_save_folder(Settings {}) == "Imágenes/Capturas"
-        assert resolve_save_folder(Settings { folder: .Some("~/Shots") }) == "~/Shots"
+        assert config_dir_for(false) == ".config/Enquadre"
+        assert resolve_save_folder_for(Settings {}, false) == "Imágenes/Capturas"
+        assert resolve_save_folder_for(Settings { folder: .Some("~/Shots") }, false) == "~/Shots"
+    }
+}
+
+test "windows config_dir and resolve_save_folder fallbacks" {
+    let env_full = env_from([
+        ("LOCALAPPDATA", "C:\\Users\\valen\\AppData\\Local")
+        ("USERPROFILE", "C:\\Users\\valen")
+        ("HOME", "/ignored/home")
+    ])?
+    provide { std.sys.Env.Fixed(move env_full) } {
+        assert config_dir_for(true) == "C:\\Users\\valen\\AppData\\Local/Enquadre"
+        assert resolve_save_folder_for(Settings {}, true) == "C:\\Users\\valen/Pictures"
+        assert resolve_save_folder_for(Settings { folder: .Some("~") }, true) == "C:\\Users\\valen"
+        assert resolve_save_folder_for(Settings { folder: .Some("~/Shots") }, true) == "C:\\Users\\valen/Shots"
+        assert resolve_save_folder_for(Settings { folder: .Some("~\\Captures") }, true) == "C:\\Users\\valen/Captures"
+        assert resolve_save_folder_for(Settings { folder: .Some("D:\\Shots") }, true) == "D:\\Shots"
+    }
+
+    let env_userprofile = env_from([
+        ("LOCALAPPDATA", "")
+        ("USERPROFILE", "C:\\Users\\valen")
+    ])?
+    provide { std.sys.Env.Fixed(move env_userprofile) } {
+        assert config_dir_for(true) == "C:\\Users\\valen/Enquadre"
+        assert resolve_save_folder_for(Settings {}, true) == "C:\\Users\\valen/Pictures"
+    }
+
+    let env_home_only = env_from([
+        ("HOME", "C:\\Users\\fallback")
+    ])?
+    provide { std.sys.Env.Fixed(move env_home_only) } {
+        assert config_dir_for(true) == "Enquadre"
+        assert resolve_save_folder_for(Settings {}, true) == "C:\\Users\\fallback/Pictures"
+        assert resolve_save_folder_for(Settings { folder: .Some("~\\Pics") }, true) == "C:\\Users\\fallback/Pics"
+    }
+
+    provide { std.sys.Env.Empty } {
+        assert config_dir_for(true) == "Enquadre"
+        assert resolve_save_folder_for(Settings {}, true) == "Pictures"
+        assert resolve_save_folder_for(Settings { folder: .Some("~\\Shots") }, true) == "~\\Shots"
     }
 }
 
@@ -257,7 +306,7 @@ test "parse_settings CRLF and empty folder or after" {
 }
 
 test "load_settings and save_settings with MemFs" {
-    let env = env_from([("HOME", "/home/alice")])?
+    let env = env_from([("HOME", "/home/alice"), ("LOCALAPPDATA", "/home/alice/AppData/Local")])?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
         let missing = load_settings()
         assert missing == Settings {}
@@ -273,7 +322,7 @@ test "load_settings and save_settings with MemFs" {
             r#region: .Some(SavedRegion { monitor: "eDP-1", x: 12, y: 34, w: 500, h: 400 })
         }
         save_settings(want)
-        assert std.sys.Fs.exists("/home/alice/.config/Enquadre/settings.txt")?
+        assert std.sys.Fs.exists(config_path())?
 
         let loaded = load_settings()
         assert loaded == want
@@ -281,11 +330,11 @@ test "load_settings and save_settings with MemFs" {
 }
 
 test "load_settings handles invalid UTF-8 file gracefully" {
-    let env = env_from([("HOME", "/home/bob")])?
+    let env = env_from([("HOME", "/home/bob"), ("LOCALAPPDATA", "/home/bob/AppData/Local")])?
     provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/home/bob/.config/Enquadre")?
+        std.sys.Fs.make_dir_all(config_dir())?
         let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8]
-        std.sys.Fs.write("/home/bob/.config/Enquadre/settings.txt", bad_bytes)?
+        std.sys.Fs.write(config_path(), bad_bytes)?
         let loaded = load_settings()
         assert loaded == Settings {}
     }

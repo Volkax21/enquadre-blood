@@ -267,26 +267,52 @@ test "save_png_to_folder creates nested dir and writes unique pngs under MemFs" 
 
 test "run_after_command quotes file path and extracts http/https URLs" {
     provide { std.sys.SystemProcess } {
-        let r_https = run_after_command("printf '  https://i.example.com/abc.png\\n'", "/tmp/a.png")
-        assert r_https == .Some("https://i.example.com/abc.png")
+        if std.os.windows() {
+            let r_https = run_after_command("echo https://i.example.com/abc.png", "C:\\tmp\\a.png")
+            assert r_https == .Some("https://i.example.com/abc.png")
 
-        let r_http = run_after_command("printf 'http://localhost:8080/shot.png\\n'", "/tmp/a.png")
-        assert r_http == .Some("http://localhost:8080/shot.png")
+            let r_http = run_after_command("echo http://localhost:8080/shot.png", "C:\\tmp\\a.png")
+            assert r_http == .Some("http://localhost:8080/shot.png")
 
-        let r_non_url = run_after_command("printf 'saved ok\\n'", "/tmp/a.png")
-        assert r_non_url == .None
+            let r_non_url = run_after_command("echo saved ok", "C:\\tmp\\a.png")
+            assert r_non_url == .None
 
-        let r_fail = run_after_command("printf 'https://ignored.example/x'; exit 1", "/tmp/a.png")
-        assert r_fail == .None
+            let r_fail = run_after_command("echo https://ignored.example/x & exit /b 1", "C:\\tmp\\a.png")
+            assert r_fail == .None
 
-        let r_empty = run_after_command("   ", "/tmp/a.png")
-        assert r_empty == .None
+            let r_empty = run_after_command("   ", "C:\\tmp\\a.png")
+            assert r_empty == .None
 
-        // Verify shell_quote preserves spaces, single quotes, and dollar signs literally.
-        let weird_path = "/tmp/my 'shot' $$USER.png"
-        let r_quoted = run_after_command("test {file} = \"/tmp/my 'shot' \\$$USER.png\" && printf 'https://ok.test/1'", weird_path)
-        assert r_quoted == .Some("https://ok.test/1")
+            let r_quoted = run_after_command("if {file}==\"C:\\tmp\\my shot.png\" echo https://ok.test/1", "C:\\tmp\\my shot.png")
+            assert r_quoted == .Some("https://ok.test/1")
+        } else {
+            let r_https = run_after_command("printf '  https://i.example.com/abc.png\\n'", "/tmp/a.png")
+            assert r_https == .Some("https://i.example.com/abc.png")
+
+            let r_http = run_after_command("printf 'http://localhost:8080/shot.png\\n'", "/tmp/a.png")
+            assert r_http == .Some("http://localhost:8080/shot.png")
+
+            let r_non_url = run_after_command("printf 'saved ok\\n'", "/tmp/a.png")
+            assert r_non_url == .None
+
+            let r_fail = run_after_command("printf 'https://ignored.example/x'; exit 1", "/tmp/a.png")
+            assert r_fail == .None
+
+            let r_empty = run_after_command("   ", "/tmp/a.png")
+            assert r_empty == .None
+
+            // Verify shell_quote preserves spaces, single quotes, and dollar signs literally.
+            let weird_path = "/tmp/my 'shot' $$USER.png"
+            let r_quoted = run_after_command("test {file} = \"/tmp/my 'shot' \\$$USER.png\" && printf 'https://ok.test/1'", weird_path)
+            assert r_quoted == .Some("https://ok.test/1")
+        }
     }
+}
+
+test "cmd_quote wraps and escapes double quotes" {
+    assert cmd_quote("") == "\"\""
+    assert cmd_quote("C:\\tmp\\shot.png") == "\"C:\\tmp\\shot.png\""
+    assert cmd_quote("a \"quoted\" path") == "\"a \"\"quoted\"\" path\""
 }
 
 test "dollar escape in sh positional args produces single dollar" {
@@ -324,32 +350,82 @@ test "Process.Test fallback behavior for process-backed helpers" {
 
 test "NativeIo fast IPC and screencopy fallback cleanly when unavailable" {
     provide { std.sys.Env.Empty, NativeIo, std.sys.Process.Test, std.sys.MemFs } {
-        assert query_hypr_ipc("j/monitors").is_none()
-        assert query_monitors_fast().len() == 0
-        assert query_active_monitor_fast().is_none()
-        let dummy = MonitorInfo {
-            name: "DP-1"
-            id: 0
-            x: 0
-            y: 0
-            width: 1920
-            height: 1080
-            scale: 1.0
-            focused: true
-            active_workspace_id: 1
+        if !std.os.windows() {
+            assert query_hypr_ipc("j/monitors").is_none()
+            assert query_monitors_fast().len() == 0
+            assert query_active_monitor_fast().is_none()
+            let dummy = MonitorInfo {
+                name: "DP-1"
+                id: 0
+                x: 0
+                y: 0
+                width: 1920
+                height: 1080
+                scale: 1.0
+                focused: true
+                active_workspace_id: 1
+            }
+            assert query_snap_windows_fast(dummy).len() == 0
         }
-        assert query_snap_windows_fast(dummy).len() == 0
         assert capture_monitor_rgba("__enquadre_missing_output__", false).is_none()
     }
 }
 
 test "NativeIo hypr_ipc returns -1 for missing socket and screencopy_take_rgba returns 0 when unstaged" {
     provide { std.sys.Env.Test, NativeIo } {
-        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/tmp/enquadre-nonexistent-runtime")
-        std.sys.Env.Test.set("HYPRLAND_INSTANCE_SIGNATURE", "missing-sig")
-        assert query_hypr_ipc("j/monitors").is_none()
+        if !std.os.windows() {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/tmp/enquadre-nonexistent-runtime")
+            std.sys.Env.Test.set("HYPRLAND_INSTANCE_SIGNATURE", "missing-sig")
+            assert query_hypr_ipc("j/monitors").is_none()
+        }
 
         let empty_dst = Vec.filled<u8>(64u64, 0u8)
         assert NativeIo.screencopy_take_rgba(mut empty_dst) == 0u64
+    }
+}
+
+test "NativeIo fast timestamp, save, sleep, and clipboard fallback" {
+    provide { NativeIo, std.sys.Process.Test, std.sys.MemFs } {
+        let stem = current_timestamp_stem_fast()
+        assert stem.starts_with("Enquadre ")
+        assert stem.len() == 28u64
+
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let .Some(p1) = save_png_to_folder_fast("/shots/fast", png.view_of()) else {
+            std.test.fail_msg("expected fast save to succeed")
+            return
+        }
+        assert p1.starts_with("/shots/fast/Enquadre ")
+        assert p1.ends_with(".png")
+        let read_back = std.sys.Fs.read(p1)?
+        assert read_back == png
+
+        let .Some(p2) = save_png_to_folder_fast("/shots/fast", png.view_of()) else {
+            std.test.fail_msg("expected second fast save to succeed")
+            return
+        }
+        assert p2 != p1
+
+        sleep_seconds_native(0u32)
+        NativeIo.sleep_ms(1u32)
+
+        assert copy_text_native("hello")
+        let img = image.Image {
+            w: 1u32
+            h: 1u32
+            pixels: [255u8, 0u8, 0u8, 255u8]
+        }
+        assert copy_image_to_clipboard(png.view_of(), img)
+    }
+}
+
+test "NativeIo single-instance capture lock acquires, releases, and re-acquires cleanly" {
+    provide { NativeIo } {
+        defer release_capture_lock()
+        assert acquire_capture_lock()
+        release_capture_lock()
+        release_capture_lock()
+        assert acquire_capture_lock()
+        release_capture_lock()
     }
 }

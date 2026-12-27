@@ -1,8 +1,17 @@
 # enquadre-blood
 
-A clean-room rewrite of [Enquadre](https://github.com/Microck/enquadre) in [Blood](https://github.com/anomalyco/blood) for Hyprland and wlroots Wayland compositors.
+A clean-room rewrite of [Enquadre](https://github.com/Microck/enquadre) in [Blood](https://github.com/anomalyco/blood) for Linux (Hyprland / wlroots Wayland) and Windows 10/11.
 
-No background daemon, no Vulkan, no `wgpu`, no GPU shader cold-start. It captures directly over `wlr-screencopy-unstable-v1`, renders into `wl_shm` buffers with FreeType text, and exits as soon as you finish.
+No background daemon, no Vulkan, no `wgpu`, no GPU shader cold-start. On Linux it captures directly over `wlr-screencopy-unstable-v1` and renders into `wl_shm` buffers with FreeType text. On Windows it uses Win32 GDI + DWM directly (`user32`, `gdi32`, `dwmapi`), builds as a standalone `.exe` with zero external DLLs, and exits as soon as you finish.
+
+## Download
+
+Prebuilt binaries are published on [Releases](https://github.com/Volkax21/enquadre-blood/releases/latest) (verified by `SHA256SUMS.txt`):
+
+| Platform | Packages |
+| --- | --- |
+| Linux (x86_64, Wayland/wlroots) | `.AppImage` or `.tar.gz` |
+| Windows 10/11 (x86_64) | Standalone `.exe` (zero external DLLs) |
 
 ## Benchmarks (Arch Linux / Hyprland, 1920x1080)
 
@@ -21,12 +30,14 @@ Runtime shared libraries (`ldd`): `wayland-client`, `wayland-cursor`, `xkbcommon
 
 ## Features
 
-- **Capture overlay (`wlr-layer-shell`)**: freezes the active monitor at native resolution via `wlr-screencopy-unstable-v1` (with `grim` fallback), single-pass `wl_shm` dimming and border compositing, live pixel magnifier with `#RRGGBB` readout, and floating Copy / Save / Edit bar.
-- **Window snapping on Hyprland**: queries Hyprland's Unix socket directly (~0.2 ms) for visible window bounds on the active workspace so hovering and single-clicking snaps to windows even on Wayland.
-- **Annotation editor (`xdg-shell`)**: 12 tools (Select, Pen, Highlight, Arrow, Rectangle, Pixelate, Blackout, Spotlight, Numbered Step, Text, Eyedropper, Crop with undo), 7 ink swatches, 3 stroke widths, optional rounded frame, full undo/redo, clipboard copy (`wl-copy`), and PNG export.
-- **Compatible config**: reads and writes `~/.config/Enquadre/settings.txt` (`snap`, `magnifier`, `cursor`, `notifications`, `quick-copy`, `quick-save`, `delay`, `folder`, `after`, `region`).
+- **Capture overlay**: freezes the active monitor at native resolution (`wlr-screencopy-unstable-v1` + `wlr-layer-shell` on Linux, `BitBlt` + borderless topmost Win32 window on Windows), single-pass dimming and border compositing, live pixel magnifier with `#RRGGBB` readout, single-instance lock so repeated hotkeys do not stack overlays, and floating Copy / Save / Edit bar.
+- **Window snapping**: queries Hyprland's Unix socket directly (~0.2 ms) on Linux or enumerates visible DWM window bounds on Windows so hovering and single-clicking snaps to windows.
+- **Annotation editor**: 12 tools (Select, Pen, Highlight, Arrow, Rectangle, Pixelate, Blackout, Spotlight, Numbered Step, Text, Eyedropper, Crop with undo), 7 ink swatches, 3 stroke widths, optional rounded frame, full undo/redo, clipboard copy (`wl-copy` on Linux, native Win32 CF_DIB / PNG on Windows), and PNG export.
+- **Compatible config**: reads and writes `~/.config/Enquadre/settings.txt` on Linux and `%LOCALAPPDATA%\Enquadre\settings.txt` on Windows (`snap`, `magnifier`, `cursor`, `notifications`, `quick-copy`, `quick-save`, `delay`, `folder`, `after`, `region`).
 
 ## Dependencies
+
+### Linux (Hyprland / wlroots)
 
 Build-time:
 - [Blood](https://github.com/anomalyco/blood) `0.0.24`
@@ -38,13 +49,32 @@ Runtime:
 - `wl-copy` (from `wl-clipboard`) for clipboard support
 - Optional: `notify-send` for notifications, `grim` as capture fallback
 
+### Windows 10/11
+
+Build-time:
+- [Blood](https://github.com/anomalyco/blood) `0.0.24`
+- `clang` and the MSVC C++ build tools (`user32`, `gdi32`, `dwmapi` from the Windows SDK)
+
+Runtime:
+- Standalone `.exe`, zero external DLLs (links only system `user32.dll`, `gdi32.dll`, `dwmapi.dll`).
+
 ## Build and install
 
+Linux:
+
 ```sh
-blood pkg lock
+blood pkg fetch
 blood test
 blood build enquadre.main --release --opt=3 --lto=thin -o enquadre-blood
 install -Dm755 enquadre-blood ~/.local/bin/enquadre
+```
+
+Windows (Developer PowerShell):
+
+```powershell
+blood pkg fetch
+blood test
+blood build enquadre.main --release --opt=3 --lto=thin -o enquadre-blood.exe
 ```
 
 ## Usage

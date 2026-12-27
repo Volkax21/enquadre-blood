@@ -1,10 +1,16 @@
 namespace enquadre.wayland_io
 
-/// Native Linux FFI for Wayland `wlr-screencopy-unstable-v1` and Hyprland Unix socket IPC.
+/// Native FFI for screen capture, monitor/window IPC, clipboard, timestamp, sleep, and single-instance lock.
 pub extern service NativeIo {
     fn screencopy_start(name: [u8], overlay_cursor: u32, mut out_dims: [u32]) -> u32 = "enquadre_screencopy_start"
     fn screencopy_take_rgba(mut dst: [u8]) -> u64 = "enquadre_screencopy_take_rgba"
     fn hypr_ipc(sock: [u8], req: [u8], mut out: [u8]) -> i64 = "enquadre_hypr_ipc"
+    fn copy_image(png: [u8], rgba: [u8], w: u32, h: u32) -> u32 = "enquadre_platform_copy_image"
+    fn copy_text(text: [u8]) -> u32 = "enquadre_platform_copy_text"
+    fn timestamp(mut out: [u8]) -> u64 = "enquadre_platform_timestamp"
+    fn sleep_ms(ms: u32) = "enquadre_platform_sleep_ms"
+    fn try_capture_lock() -> u32 = "enquadre_platform_try_capture_lock"
+    fn release_capture_lock() = "enquadre_platform_release_capture_lock"
 }
 
 /// Hyprland monitor metadata from `hyprctl monitors -j`.
@@ -34,6 +40,12 @@ pub struct WindowRect {
 pub fn shell_quote(s: str) -> str {
     let escaped = s.replace("'", "'\\''")
     "'${escaped}'"
+}
+
+/// Windows `cmd /C` double-quote escaping.
+pub fn cmd_quote(s: str) -> str {
+    let escaped = s.replace("\"", "\"\"")
+    "\"${escaped}\""
 }
 
 priv fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
@@ -173,14 +185,18 @@ pub fn parse_clients_json(json_str: str, active_workspace_id: i32, mon_x: i32, m
     out
 }
 
-/// Queries Hyprland directly over its Unix IPC socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`).
+/// Queries Hyprland over its Unix IPC socket on Linux, or native Win32 enumeration on Windows.
 pub fn query_hypr_ipc(cmd: str) -> Option<str> needs { std.sys.Env, NativeIo } {
-    let .Some(xdg) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
-    let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
-    if xdg.is_empty() || sig.is_empty() {
-        return .None
+    let sock_path: str = if std.os.windows() {
+        ""
+    } else {
+        let .Some(xdg) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+        let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+        if xdg.is_empty() || sig.is_empty() {
+            return .None
+        }
+        "${xdg}/hypr/${sig}/.socket.sock"
     }
-    let sock_path = "${xdg}/hypr/${sig}/.socket.sock"
     let sock_bytes = std.bytes.of_str(sock_path)
     let req_bytes = std.bytes.of_str(cmd)
     let out = Vec.filled<u8>(262144u64, 0u8)
@@ -377,6 +393,42 @@ pub fn copy_text_to_clipboard(text: str) -> bool needs { std.sys.Process } {
     }
 }
 
+/// Copies an image to the clipboard natively when supported (Windows Win32),
+/// falling back to `wl-copy` on Linux.
+pub fn copy_image_to_clipboard(png_bytes: [u8], img: image.Image) -> bool needs { NativeIo, std.sys.Process, std.sys.Fs } {
+    if NativeIo.copy_image(png_bytes, img.pixels, img.w, img.h) != 0u32 {
+        return true
+    }
+    copy_png_to_clipboard(png_bytes)
+}
+
+/// Copies UTF-8 text to the clipboard natively when supported (Windows Win32),
+/// falling back to `wl-copy` on Linux.
+pub fn copy_text_native(text: str) -> bool needs { NativeIo, std.sys.Process } {
+    if NativeIo.copy_text(std.bytes.of_str(text)) != 0u32 {
+        return true
+    }
+    copy_text_to_clipboard(text)
+}
+
+/// Acquires the single-instance capture lock. Returns `false` if another capture overlay is already active.
+pub fn acquire_capture_lock() -> bool needs { NativeIo } {
+    NativeIo.try_capture_lock() != 0u32
+}
+
+/// Releases the single-instance capture lock if held by this process.
+pub fn release_capture_lock() needs { NativeIo } {
+    NativeIo.release_capture_lock()
+}
+
+/// Sleeps for `sec` seconds using native OS sleep (no subprocess).
+pub fn sleep_seconds_native(sec: u32) needs { NativeIo } {
+    if sec == 0u32 {
+        return
+    }
+    NativeIo.sleep_ms(sec * 1000u32)
+}
+
 priv fn format_filename(stem: str, ext: str, index: u64) -> str {
     let clean_ext = ext.strip_prefix(".") catch {
         NotFound { .. } => ext.clone()
@@ -432,6 +484,23 @@ pub fn current_timestamp_stem() -> str needs { std.sys.Process } {
     }
 }
 
+/// Returns the local timestamp filename stem natively (no subprocesses),
+/// falling back to `"Enquadre screenshot"`.
+pub fn current_timestamp_stem_fast() -> str needs { NativeIo } {
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let n = NativeIo.timestamp(mut buf)
+    if n > 0u64 && n <= buf.len() {
+        let s = std.text.from_utf8(buf.slice(0u64, n)) catch {
+            std.Malformed { .. } => return "Enquadre screenshot"
+        }
+        let trimmed = s.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "Enquadre screenshot"
+}
+
 /// Ensures `folder` exists, writes `png_bytes` to a unique timestamped PNG path, and returns it.
 pub fn save_png_to_folder(folder: str, png_bytes: [u8]) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     try {
@@ -449,8 +518,28 @@ pub fn save_png_to_folder(folder: str, png_bytes: [u8]) -> Option<str> needs { s
     .Some(path)
 }
 
-/// Sends a desktop notification using `notify-send -a Enquadre <title> <body>`.
+/// Ensures `folder` exists, writes `png_bytes` to a unique timestamped PNG path using native timestamps.
+pub fn save_png_to_folder_fast(folder: str, png_bytes: [u8]) -> Option<str> needs { NativeIo, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let stem = current_timestamp_stem_fast()
+    let path = build_unique_save_path(folder, stem, "png")
+    try {
+        std.sys.Fs.write(path, slice_to_vec(png_bytes))?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(path)
+}
+
+/// Sends a desktop notification using `notify-send -a Enquadre <title> <body>` (Linux only).
 pub fn send_notification(title: str, body: str) needs { std.sys.Process } {
+    if std.os.windows() {
+        return
+    }
     let cmd = std.sys.command("notify-send")
     std.sys.arg(mut cmd, "-a")
     std.sys.arg(mut cmd, "Enquadre")
@@ -461,16 +550,26 @@ pub fn send_notification(title: str, body: str) needs { std.sys.Process } {
     let _ = try std.sys.Process.run_status(cmd)
 }
 
-/// Runs a post-save shell template replacing `{file}` with `shell_quote(file_path)`.
+/// Runs a post-save shell template replacing `{file}` with a quoted file path.
+/// Uses `cmd /C` with double-quoting on Windows and `sh -c` with single-quoting on Linux.
 /// Returns `.Some(url)` if trimmed stdout starts with `http://` or `https://`.
 pub fn run_after_command(template: str, file_path: str) -> Option<str> needs { std.sys.Process } {
     if template.trim().is_empty() {
         return .None
     }
-    let script = template.replace("{file}", shell_quote(file_path))
-    let cmd = std.sys.command("sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
+    let cmd = if std.os.windows() {
+        let script = template.replace("{file}", cmd_quote(file_path))
+        let c = std.sys.command("cmd")
+        std.sys.arg(mut c, "/C")
+        std.sys.arg(mut c, script)
+        c
+    } else {
+        let script = template.replace("{file}", shell_quote(file_path))
+        let c = std.sys.command("sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, script)
+        c
+    }
     let out = try {
         std.sys.Process.run(cmd)?
     } catch {

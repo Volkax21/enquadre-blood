@@ -32,5 +32,11 @@ Package {
             ]
             libs: ["wayland-client", "wayland-cursor", "xkbcommon", "freetype", "fontconfig", "m"]
         }
+        windows: Link {
+            c_sources: ["c/enquadre_win.c"]
+            include_dirs: ["c"]
+            c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "gdi32", "dwmapi"]
+        }
     } }
 }
